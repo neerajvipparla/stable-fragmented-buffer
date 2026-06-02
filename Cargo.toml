@@ -15,4 +15,28 @@ libc = "0.2"          # Unix mmap
 winapi = { version = "0.3", features = ["memoryapi", "winnt"] }  # Windows VirtualAlloc
 
 [dev-dependencies]
-criterion = "0.5"     # Benchmarking
+criterion = { version = "0.5", features = ["html_reports"] }
+hdrhistogram = "7"
+
+# ── Criterion benchmark targets ──────────────────────────────────────────────
+# harness = false: lets Criterion control the test runner (required)
+
+[[bench]]
+name = "append_throughput"
+harness = false
+
+[[bench]]
+name = "resolve_throughput"
+harness = false
+
+[[bench]]
+name = "concurrent_append"
+harness = false
+
+[[bench]]
+name = "latency_percentiles"
+harness = false
+
+[[bench]]
+name = "cleanup_throughput"
+harness = false
