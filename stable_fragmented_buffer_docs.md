@@ -37,10 +37,11 @@ sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffe
 ## Imports
 
 ```rust
-use sfb::{PinnedBlobStore, Config, BlobError, OverflowHandle};
+use sfb::{PinnedBlobStore, Config, BlobError, OverflowHandle, BackendMode};
 use sfb::backend::shared::{SharedBackend, DEFAULT_CHUNK_SIZE};
-use sfb::lifecycle::BlobStoreLifecycleExt;
+use sfb::lifecycle::{BlobStoreLifecycleExt, LifecycleManager};
 use sfb::profiling::{Profiler, ProfileStats};
+use sfb::types::now_ms; // public timestamp helper
 ```
 
 ---
@@ -81,9 +82,9 @@ pub struct Config {
 | Method | Signature | Time | Description |
 |---|---|---|---|
 | `append_shared` | `fn append_shared(&self, data: &[u8]) -> Result<OverflowHandle>` | O(1) amortised | CAS-loop write. Returns 24-byte handle. Triggers prefetch at 80%. |
-| `resolve` | `fn resolve(&self, handle: &OverflowHandle) -> Option<Vec<u8>>` | O(data_size) | Copies data out of mmap. Returns `None` if expired/recycled. Post-copy generation recheck prevents stale reads. |
+| `resolve` | `fn resolve(&self, handle: &OverflowHandle) -> Option<Vec<u8>>` | O(data_size) | Copies data out of mmap using `config.default_ttl_ms`. Returns `None` if expired/recycled. Post-copy generation recheck prevents stale reads. |
 | `acknowledge_shared` | `fn acknowledge_shared(&self, handle: &OverflowHandle) -> bool` | O(1) | Atomic `fetch_add` on ack counter. Stamps `empty_since` when fully acked. |
-| `cleanup_shared` | `fn cleanup_shared(&self) -> usize` | O(chunks) | Sweeps all non-active chunks. Frees those that are fully acked + decayed OR TTL-expired. Calls `shm_unlink` on freed chunks. |
+| `cleanup_shared` | `fn cleanup_shared(&self) -> usize` | O(chunks) | Delegates to `SharedBackend::cleanup_chunks(ttl_ms, decay_timeout_ms)`. Sweeps all non-active chunks. **Unlinks** freed chunks via `shm_unlink` (truly frees tmpfs memory — does NOT recycle in-place). |
 | `is_shared` | `fn is_shared(&self) -> bool` | O(1) | Returns `true` if in shared mode. |
 | `debug_chunks` | `fn debug_chunks(&self)` | O(chunks) | Prints chunk state to stderr. |
 
@@ -94,6 +95,21 @@ pub struct Config {
 | `SharedBackend::cleanup_namespace` | `fn cleanup_namespace(namespace: &str) -> Result<()>` | Unlinks all `/dev/shm` files for a namespace. Call at startup to clean up after a previous crash. |
 
 > **Important:** `PinnedBlobStore` is `Send + Sync`. Wrap in `Arc` for multi-threaded use. The **creator** process unlinks all shm files on `Drop`. **Attachers** only `munmap` without unlinking.
+
+#### Lower-Level: `SharedBackend` Direct Constructors
+
+You can also use `SharedBackend` directly (without `PinnedBlobStore`) for cases where you only need the cross-process arena:
+
+| Method | Signature | Description |
+|---|---|---|
+| `SharedBackend::create` | `fn create(namespace: &str, chunk_size: usize, max_chunks: Option<u32>) -> Result<Self>` | Create the shared arena (creator process). Allocates control file + chunk 0. |
+| `SharedBackend::attach` | `fn attach(namespace: &str, max_chunks: Option<u32>) -> Result<Self>` | Attach to an existing arena. Reads chunk size from control file, eagerly maps all existing chunks. |
+| `.append(&data)` | `fn append(&self, data: &[u8]) -> Result<OverflowHandle>` | CAS-loop append. |
+| `.resolve(&handle, ttl_ms)` | `fn resolve(&self, handle: &OverflowHandle, ttl_ms: u64) -> Option<Vec<u8>>` | Resolve with explicit TTL. |
+| `.acknowledge(&handle)` | `fn acknowledge(&self, handle: &OverflowHandle) -> bool` | Increment ack counter. |
+| `.cleanup_chunks(ttl_ms, decay_ms)` | `fn cleanup_chunks(&self, ttl_ms: u64, decay_timeout_ms: u64) -> usize` | Sweep and **unlink** eligible chunks. |
+
+> **Note:** When using `SharedBackend` directly, `shm_open_and_mmap` automatically handles stale files: if `O_EXCL` creation fails with `EEXIST` (common after a crash on macOS), the file is unlinked and creation is retried once.
 
 ---
 
@@ -158,11 +174,13 @@ The background thread holds a `Weak<PinnedBlobStore>` and exits when `upgrade()`
 
 #### Cleanup Decision Flow
 
-For each non-active chunk:
-1. **Ack path**: `ack_count >= entry_count` AND `now - empty_since >= decay_timeout_ms` -> free
-2. **TTL path**: `now - first_write_ts > default_ttl_ms` -> free (regardless of ack state)
+`cleanup_shared()` delegates to `SharedBackend::cleanup_chunks(ttl_ms, decay_timeout_ms)`. For each non-active chunk:
+1. **Ack path**: `ack_count >= entry_count` AND `now - empty_since >= decay_timeout_ms` → free
+2. **TTL path**: `first_write_ts > 0` AND `now - first_write_ts > default_ttl_ms` → free (regardless of ack state)
 
-"Free" means: remove from `BTreeMap`, `munmap`, `close fd`, and `shm_unlink` (truly frees tmpfs memory).
+"Free" means: remove from `BTreeMap`, `munmap` + `close fd` (via `SharedChunk::Drop`), then `shm_unlink` (truly frees tmpfs memory).
+
+> **Important:** Freed chunks are **not** recycled in-place with a new generation. They are fully unlinked. New chunks are allocated fresh on demand via `allocate_next_chunk()`. The `find_recycled_chunk()` scan only reuses chunks whose `used == 0 && entry_count == 0` (i.e. chunks that were pre-fetched but never written to).
 
 ---
 
@@ -238,7 +256,7 @@ let cons = Arc::clone(&store);
 std::thread::spawn(move || {
     let handle = rx.recv().unwrap();
     if let Some(data) = cons.resolve(&handle) {
-        // data is Vec<u8> — safe even if chunk is recycled later
+        // data is Vec<u8> — safe even if the underlying chunk is later unlinked
         cons.acknowledge_shared(&handle);
     }
 });
