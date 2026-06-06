@@ -3,9 +3,9 @@
 //! Per-operation latency distribution using HDR Histogram.
 //!
 //! A single histogram accumulates across all Criterion samples per payload size
-//! and prints once at the end. Uses `iter_custom` so store creation and warmup
-//! are outside the timed region, and each iteration uses a fresh store to
-//! prevent indefinite /dev/shm accumulation.
+//! and prints once at the end. Uses `iter_custom` with chunk recycling so that:
+//!   1. All `iters` requested by Criterion are actually run (no capping).
+//!   2. `/dev/shm` stays bounded at ~1 chunk regardless of iteration count.
 //!
 //! Percentiles reported: p50, p90, p99, p99.9, max, stddev
 //!
@@ -15,12 +15,10 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use hdrhistogram::Histogram;
 use stable_fragmented_buffer::{Config, OverflowHandle, PinnedBlobStore, SharedBackend};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CHUNK_SIZE: usize = 32 * 1024 * 1024;
 const WARMUP_OPS: usize = 1_000;
-const SAMPLE_OPS: usize = 10_000;
 
 fn ns(tag: &str) -> String {
     format!("lp_{}", tag)
@@ -58,35 +56,39 @@ fn latency_append_shared(c: &mut Criterion) {
 
     for &size in &payload_sizes {
         let data = vec![0xABu8; size];
+        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
         let mut hist = new_histogram();
 
         group.bench_function(format!("{}B", size), |b| {
-            b.iter_custom(|iters| {
-                let namespace = ns(&format!("app_{}", size));
-                cleanup(&namespace);
-                let store = Arc::new(
-                    PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
-                        .expect("new_shared failed"),
-                );
+            b.iter_custom(|total_iters| {
+                // Chunk-recycle: recreate the store every msgs_per_chunk appends so
+                // /dev/shm stays at ~1 chunk while running all total_iters ops.
+                let mut elapsed = Duration::ZERO;
+                let mut iters_done = 0u64;
 
-                for _ in 0..WARMUP_OPS {
-                    let _ = store.append_shared(&data).unwrap();
+                while iters_done < total_iters {
+                    let namespace = ns(&format!("app_{}", size));
+                    cleanup(&namespace);
+                    let store =
+                        PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
+                            .expect("new_shared failed");
+
+                    let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                    for _ in 0..batch {
+                        let t0 = Instant::now();
+                        let h = store.append_shared(&data).unwrap();
+                        let op = t0.elapsed();
+                        elapsed += op;
+                        criterion::black_box(h);
+                        hist.record(op.as_nanos().min(10_000_000_000) as u64).unwrap();
+                        iters_done += 1;
+                    }
+
+                    drop(store);
+                    cleanup(&namespace);
                 }
 
-                let mut total = Duration::ZERO;
-                let ops = iters.min(SAMPLE_OPS as u64);
-                for _ in 0..ops {
-                    let t0 = Instant::now();
-                    let h = store.append_shared(&data).unwrap();
-                    let elapsed = t0.elapsed();
-                    total += elapsed;
-                    criterion::black_box(h);
-                    hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
-                }
-
-                drop(store);
-                cleanup(&namespace);
-                total
+                elapsed
             });
         });
 
@@ -98,6 +100,9 @@ fn latency_append_shared(c: &mut Criterion) {
 }
 
 // ── resolve latency ───────────────────────────────────────────────────────
+//
+// Resolve reads the same handle in a tight loop — no /dev/shm accumulation,
+// so no chunk recycling needed. Runs all iters correctly.
 
 fn latency_resolve(c: &mut Criterion) {
     let payload_sizes = [64usize, 4_096, 65_536];
@@ -114,10 +119,9 @@ fn latency_resolve(c: &mut Criterion) {
             b.iter_custom(|iters| {
                 let namespace = ns(&format!("res_{}", size));
                 cleanup(&namespace);
-                let store = Arc::new(
+                let store =
                     PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
-                        .expect("new_shared failed"),
-                );
+                        .expect("new_shared failed");
 
                 let handle: OverflowHandle = store.append_shared(&data).unwrap();
 
@@ -129,10 +133,10 @@ fn latency_resolve(c: &mut Criterion) {
                 for _ in 0..iters {
                     let t0 = Instant::now();
                     let r = store.resolve(&handle);
-                    let elapsed = t0.elapsed();
-                    total += elapsed;
+                    let op = t0.elapsed();
+                    total += op;
                     criterion::black_box(r);
-                    hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
+                    hist.record(op.as_nanos().min(10_000_000_000) as u64).unwrap();
                 }
 
                 drop(store);
@@ -151,7 +155,10 @@ fn latency_resolve(c: &mut Criterion) {
 // ── acknowledge latency ───────────────────────────────────────────────────
 
 fn latency_acknowledge(c: &mut Criterion) {
-    let data = vec![0u8; 4_096];
+    const ACK_PAYLOAD: usize = 4_096;
+    let data = vec![0u8; ACK_PAYLOAD];
+    let msgs_per_chunk = (CHUNK_SIZE - 128) / ACK_PAYLOAD;
+
     let mut group = c.benchmark_group("latency/acknowledge_shared");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
@@ -160,38 +167,39 @@ fn latency_acknowledge(c: &mut Criterion) {
     let mut hist = new_histogram();
 
     group.bench_function("4KB", |b| {
-        b.iter_custom(|iters| {
-            let namespace = ns("ack");
-            cleanup(&namespace);
-            let store = Arc::new(
-                PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
-                    .expect("new_shared failed"),
-            );
+        b.iter_custom(|total_iters| {
+            // Pre-write one chunk's worth of handles, time acking them, then recycle.
+            // /dev/shm stays at ~1 chunk; all total_iters acks are measured.
+            let mut elapsed = Duration::ZERO;
+            let mut iters_done = 0u64;
 
-            // Cap pre-allocation to prevent runaway /dev/shm usage when Criterion
-            // passes large iters for fast ops like ack (nanosecond-class latency).
-            let n = (iters.min(10_000) + WARMUP_OPS as u64) as usize;
-            let handles: Vec<OverflowHandle> = (0..n)
-                .map(|_| store.append_shared(&data).unwrap())
-                .collect();
+            while iters_done < total_iters {
+                let namespace = ns("ack");
+                cleanup(&namespace);
+                let store =
+                    PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
+                        .expect("new_shared failed");
 
-            for h in handles.iter().take(WARMUP_OPS) {
-                let _ = store.acknowledge_shared(h);
+                let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                let handles: Vec<OverflowHandle> = (0..batch)
+                    .map(|_| store.append_shared(&data).unwrap())
+                    .collect();
+
+                for h in &handles {
+                    let t0 = Instant::now();
+                    let r = store.acknowledge_shared(h);
+                    let op = t0.elapsed();
+                    elapsed += op;
+                    criterion::black_box(r);
+                    hist.record(op.as_nanos().min(10_000_000_000) as u64).unwrap();
+                    iters_done += 1;
+                }
+
+                drop(store);
+                cleanup(&namespace);
             }
 
-            let mut total = Duration::ZERO;
-            for h in handles.iter().skip(WARMUP_OPS) {
-                let t0 = Instant::now();
-                let r = store.acknowledge_shared(h);
-                let elapsed = t0.elapsed();
-                total += elapsed;
-                criterion::black_box(r);
-                hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
-            }
-
-            drop(store);
-            cleanup(&namespace);
-            total
+            elapsed
         });
     });
 
@@ -203,7 +211,10 @@ fn latency_acknowledge(c: &mut Criterion) {
 // ── end-to-end round-trip: append → resolve ───────────────────────────────
 
 fn latency_roundtrip(c: &mut Criterion) {
-    let data = vec![0xCCu8; 4_096];
+    const RT_PAYLOAD: usize = 4_096;
+    let data = vec![0xCCu8; RT_PAYLOAD];
+    let msgs_per_chunk = (CHUNK_SIZE - 128) / RT_PAYLOAD;
+
     let mut group = c.benchmark_group("latency/roundtrip_append_resolve");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
@@ -212,34 +223,34 @@ fn latency_roundtrip(c: &mut Criterion) {
     let mut hist = new_histogram();
 
     group.bench_function("4KB", |b| {
-        b.iter_custom(|iters| {
-            let namespace = ns("rtt");
-            cleanup(&namespace);
-            let store = Arc::new(
-                PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
-                    .expect("new_shared failed"),
-            );
+        b.iter_custom(|total_iters| {
+            let mut elapsed = Duration::ZERO;
+            let mut iters_done = 0u64;
 
-            for _ in 0..WARMUP_OPS {
-                let h = store.append_shared(&data).unwrap();
-                let _ = store.resolve(&h);
+            while iters_done < total_iters {
+                let namespace = ns("rtt");
+                cleanup(&namespace);
+                let store =
+                    PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
+                        .expect("new_shared failed");
+
+                let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                for _ in 0..batch {
+                    let t0 = Instant::now();
+                    let handle = store.append_shared(&data).unwrap();
+                    let result = store.resolve(&handle);
+                    let op = t0.elapsed();
+                    elapsed += op;
+                    criterion::black_box((handle, result));
+                    hist.record(op.as_nanos().min(10_000_000_000) as u64).unwrap();
+                    iters_done += 1;
+                }
+
+                drop(store);
+                cleanup(&namespace);
             }
 
-            let mut total = Duration::ZERO;
-            let ops = iters.min(SAMPLE_OPS as u64);
-            for _ in 0..ops {
-                let t0 = Instant::now();
-                let handle = store.append_shared(&data).unwrap();
-                let result = store.resolve(&handle);
-                let elapsed = t0.elapsed();
-                total += elapsed;
-                criterion::black_box((handle, result));
-                hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
-            }
-
-            drop(store);
-            cleanup(&namespace);
-            total
+            elapsed
         });
     });
 
