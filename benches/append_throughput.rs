@@ -15,7 +15,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use stable_fragmented_buffer::{Config, PinnedBlobStore, SharedBackend};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ── Payload sizes to sweep ────────────────────────────────────────────────
 
@@ -54,32 +54,47 @@ fn bench_append_default(c: &mut Criterion) {
 
     for &size in PAYLOAD_SIZES {
         // Skip payloads larger than one chunk's usable capacity
-        if size >= CHUNK_SIZE - 64 {
+        if size >= CHUNK_SIZE - 128 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
+        // msgs that fit in one chunk (128-byte header)
+        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
             &data,
             |b, data| {
-                let namespace = ns(&format!("def_{}", size));
-                cleanup(&namespace);
-                let store = Arc::new(
-                    PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
-                        .expect("new_shared failed"),
-                );
+                // iter_custom: recreate the store every chunk-worth of appends so
+                // /dev/shm usage stays bounded at ~1 chunk regardless of iters.
+                b.iter_custom(|total_iters| {
+                    let mut elapsed = Duration::ZERO;
+                    let mut iters_done = 0u64;
 
-                b.iter(|| {
-                    // Only the append is timed.
-                    // black_box prevents the compiler from optimising away the result.
-                    criterion::black_box(store.append_shared(data).unwrap())
+                    while iters_done < total_iters {
+                        let namespace = ns(&format!("def_{}", size));
+                        cleanup(&namespace);
+                        let store =
+                            PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
+                                .expect("new_shared failed");
+
+                        let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                        for _ in 0..batch {
+                            let t0 = Instant::now();
+                            criterion::black_box(store.append_shared(data).unwrap());
+                            elapsed += t0.elapsed();
+                            iters_done += 1;
+                        }
+
+                        drop(store);
+                        cleanup(&namespace);
+                    }
+
+                    elapsed
                 });
-
-                drop(store);
-                cleanup(&namespace);
             },
         );
     }
@@ -96,28 +111,44 @@ fn bench_append_performance(c: &mut Criterion) {
     group.sample_size(150);
 
     for &size in PAYLOAD_SIZES {
-        if size >= CHUNK_SIZE - 64 {
+        if size >= CHUNK_SIZE - 128 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
+        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
             &data,
             |b, data| {
-                let namespace = ns(&format!("perf_{}", size));
-                cleanup(&namespace);
-                let store = Arc::new(
-                    PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
-                        .expect("new_shared failed"),
-                );
+                b.iter_custom(|total_iters| {
+                    let mut elapsed = Duration::ZERO;
+                    let mut iters_done = 0u64;
 
-                b.iter(|| criterion::black_box(store.append_shared(data).unwrap()));
+                    while iters_done < total_iters {
+                        let namespace = ns(&format!("perf_{}", size));
+                        cleanup(&namespace);
+                        let store =
+                            PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
+                                .expect("new_shared failed");
 
-                drop(store);
-                cleanup(&namespace);
+                        let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                        for _ in 0..batch {
+                            let t0 = Instant::now();
+                            criterion::black_box(store.append_shared(data).unwrap());
+                            elapsed += t0.elapsed();
+                            iters_done += 1;
+                        }
+
+                        drop(store);
+                        cleanup(&namespace);
+                    }
+
+                    elapsed
+                });
             },
         );
     }
@@ -134,28 +165,44 @@ fn bench_append_memory_efficient(c: &mut Criterion) {
     group.sample_size(150);
 
     for &size in PAYLOAD_SIZES {
-        if size >= CHUNK_SIZE - 64 {
+        if size >= CHUNK_SIZE - 128 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
+        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
             &data,
             |b, data| {
-                let namespace = ns(&format!("mem_{}", size));
-                cleanup(&namespace);
-                let store = Arc::new(
-                    PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
-                        .expect("new_shared failed"),
-                );
+                b.iter_custom(|total_iters| {
+                    let mut elapsed = Duration::ZERO;
+                    let mut iters_done = 0u64;
 
-                b.iter(|| criterion::black_box(store.append_shared(data).unwrap()));
+                    while iters_done < total_iters {
+                        let namespace = ns(&format!("mem_{}", size));
+                        cleanup(&namespace);
+                        let store =
+                            PinnedBlobStore::new_shared(config.clone(), &namespace, CHUNK_SIZE)
+                                .expect("new_shared failed");
 
-                drop(store);
-                cleanup(&namespace);
+                        let batch = (msgs_per_chunk as u64).min(total_iters - iters_done);
+                        for _ in 0..batch {
+                            let t0 = Instant::now();
+                            criterion::black_box(store.append_shared(data).unwrap());
+                            elapsed += t0.elapsed();
+                            iters_done += 1;
+                        }
+
+                        drop(store);
+                        cleanup(&namespace);
+                    }
+
+                    elapsed
+                });
             },
         );
     }
@@ -163,66 +210,65 @@ fn bench_append_memory_efficient(c: &mut Criterion) {
     group.finish();
 }
 
-// ── Benchmark: chunk overflow cost (first write to a fresh chunk) ─────────
+// ── Benchmark: chunk overflow cost (amortised over one chunk's lifetime) ───
 //
 // Tests the amortised "slow path": what happens when a write causes
 // write_head to advance to a pre-fetched (or freshly allocated) chunk.
 // We use a tiny 128 KB chunk so we can trigger overflow cheaply.
+//
+// Uses iter_custom so we fully control timing: the store is recreated
+// every msgs_per_chunk+1 appends, keeping /dev/shm usage bounded while
+// amortising the shm_open + mmap cost of chunk allocation across all
+// measured iterations.
 
 fn bench_chunk_overflow(c: &mut Criterion) {
     const SMALL_CHUNK: usize = 128 * 1024; // 128 KB — overflows quickly
-    const PAYLOAD: usize = 4_096;           // 4 KB payload
+    const PAYLOAD: usize = 4_096;          // 4 KB payload
 
     let mut group = c.benchmark_group("append_shared/chunk_overflow");
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(5));
-    group.sample_size(50); // Fewer samples — each iter creates a new chunk
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(50);
     group.throughput(Throughput::Bytes(PAYLOAD as u64));
 
     let data = vec![0xCDu8; PAYLOAD];
+    // Usable bytes per chunk = total - 64-byte header
+    let msgs_per_chunk = (SMALL_CHUNK - 64) / PAYLOAD; // ~31 for 128KB/4KB
 
     group.bench_function("128kb_chunk_4kb_payload", |b| {
-        let namespace = ns("overflow");
-        cleanup(&namespace);
-        let store = Arc::new(
-            PinnedBlobStore::new_shared(Config::default(), &namespace, SMALL_CHUNK)
-                .expect("new_shared failed"),
-        );
+        b.iter_custom(|total_iters| {
+            // iter_custom: we return the total wall-clock time for total_iters
+            // measured appends. We rebuild the store every chunk to prevent
+            // /dev/shm exhaustion.
+            let namespace = ns("overflow");
+            let mut elapsed = Duration::ZERO;
+            let mut iters_done = 0u64;
 
-        b.iter(|| {
-            // Fills the chunk rapidly, triggers chunk advance every ~31 iterations
-            criterion::black_box(store.append_shared(&data).unwrap())
-        });
-
-        drop(store);
-        cleanup(&namespace);
-    });
-
-    group.finish();
-}
-
-// ── Benchmark: heap-mode append (for comparison baseline) ────────────────
-
-fn bench_append_heap(c: &mut Criterion) {
-    let mut group = c.benchmark_group("append_heap/baseline");
-    group.warm_up_time(Duration::from_secs(2));
-    group.measurement_time(Duration::from_secs(6));
-    group.sample_size(200);
-
-    for &size in &[64usize, 4_096, 65_536] {
-        let data = vec![0u8; size];
-        group.throughput(Throughput::Bytes(size as u64));
-
-        group.bench_with_input(
-            BenchmarkId::from_parameter(size),
-            &data,
-            |b, data| {
+            while iters_done < total_iters {
+                // Store construction is NOT timed.
+                cleanup(&namespace);
                 let store =
-                    PinnedBlobStore::new(Config::default()).expect("new failed");
-                b.iter(|| criterion::black_box(store.append(data).unwrap()));
-            },
-        );
-    }
+                    PinnedBlobStore::new_shared(Config::default(), &namespace, SMALL_CHUNK)
+                        .expect("new_shared failed in iter_custom");
+
+                // Append one full chunk's worth (+1 to include the overflow hop),
+                // or however many iters are remaining — whichever is smaller.
+                let batch = (msgs_per_chunk as u64 + 1).min(total_iters - iters_done);
+                for _ in 0..batch {
+                    let t0 = Instant::now();
+                    criterion::black_box(store.append_shared(&data).unwrap());
+                    elapsed += t0.elapsed();
+                    iters_done += 1;
+                }
+
+                // store.drop() calls shm_unlink on all chunks — no explicit cleanup needed.
+                drop(store);
+            }
+
+            cleanup(&namespace); // belt-and-suspenders
+            elapsed
+        });
+    });
 
     group.finish();
 }
@@ -233,6 +279,5 @@ criterion_group!(
     bench_append_performance,
     bench_append_memory_efficient,
     bench_chunk_overflow,
-    bench_append_heap,
 );
 criterion_main!(benches);

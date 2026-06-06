@@ -2,21 +2,12 @@
 //!
 //! Per-operation latency distribution using HDR Histogram.
 //!
-//! Unlike throughput benches (which measure aggregate rate), this benchmark
-//! records the nanosecond cost of each individual call and produces:
-//!   - p50 (median) — typical latency
-//!   - p90           — 90th percentile
-//!   - p99           — 99th percentile (tail)
-//!   - p99.9         — 99.9th percentile (worst-case spikes)
-//!   - max           — single worst observation
-//!   - stddev        — jitter measurement
+//! A single histogram accumulates across all Criterion samples per payload size
+//! and prints once at the end. Uses `iter_custom` so store creation and warmup
+//! are outside the timed region, and each iteration uses a fresh store to
+//! prevent indefinite /dev/shm accumulation.
 //!
-//! HDR Histogram is O(1) per record with 3 significant figures of precision,
-//! which is the same technique used by Disruptor, Chronicle Queue, and
-//! Aeron's latency reporters.
-//!
-//! This bench runs OUTSIDE Criterion's measurement loop — it manages its own
-//! sample collection for full control. Criterion is used only for the harness.
+//! Percentiles reported: p50, p90, p99, p99.9, max, stddev
 //!
 //! Run:
 //!   cargo bench --bench latency_percentiles
@@ -25,11 +16,11 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use hdrhistogram::Histogram;
 use stable_fragmented_buffer::{Config, OverflowHandle, PinnedBlobStore, SharedBackend};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CHUNK_SIZE: usize = 32 * 1024 * 1024;
-const WARMUP_OPS: usize = 10_000;
-const SAMPLE_OPS: usize = 100_000;
+const WARMUP_OPS: usize = 1_000;
+const SAMPLE_OPS: usize = 10_000;
 
 fn ns(tag: &str) -> String {
     format!("lp_{}", tag)
@@ -39,7 +30,6 @@ fn cleanup(namespace: &str) {
     SharedBackend::cleanup_namespace(namespace).ok();
 }
 
-// HDR Histogram: 1 ns – 10 s range, 3 significant figures
 fn new_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 10_000_000_000, 3).expect("histogram init failed")
 }
@@ -61,15 +51,17 @@ fn print_histogram(label: &str, hist: &Histogram<u64>) {
 
 fn latency_append_shared(c: &mut Criterion) {
     let payload_sizes = [64usize, 4_096, 65_536];
-
     let mut group = c.benchmark_group("latency/append_shared");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(15));
 
-    // We use a single Criterion iteration to run our own measurement loop.
-    // This avoids Criterion's iteration overhead interfering with ns-precision timing.
-    group.bench_function("hdr_histogram", |b| {
-        b.iter(|| {
-            for &size in &payload_sizes {
-                let data = vec![0xABu8; size];
+    for &size in &payload_sizes {
+        let data = vec![0xABu8; size];
+        let mut hist = new_histogram();
+
+        group.bench_function(format!("{}B", size), |b| {
+            b.iter_custom(|iters| {
                 let namespace = ns(&format!("app_{}", size));
                 cleanup(&namespace);
                 let store = Arc::new(
@@ -77,34 +69,30 @@ fn latency_append_shared(c: &mut Criterion) {
                         .expect("new_shared failed"),
                 );
 
-                // Warm up: pre-touch mmap pages, fill branch predictor
                 for _ in 0..WARMUP_OPS {
                     let _ = store.append_shared(&data).unwrap();
                 }
 
-                let mut hist = new_histogram();
-
-                for _ in 0..SAMPLE_OPS {
+                let mut total = Duration::ZERO;
+                let ops = iters.min(SAMPLE_OPS as u64);
+                for _ in 0..ops {
                     let t0 = Instant::now();
-                    let handle = store.append_shared(&data).unwrap();
-                    let elapsed_ns = t0.elapsed().as_nanos() as u64;
-                    criterion::black_box(handle);
-
-                    // Saturate at histogram max to avoid panics on OS scheduler spikes
-                    hist.record(elapsed_ns.min(10_000_000_000)).unwrap();
+                    let h = store.append_shared(&data).unwrap();
+                    let elapsed = t0.elapsed();
+                    total += elapsed;
+                    criterion::black_box(h);
+                    hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
                 }
-
-                println!();
-                print_histogram(
-                    &format!("append_shared ({}B)", size),
-                    &hist,
-                );
 
                 drop(store);
                 cleanup(&namespace);
-            }
-        })
-    });
+                total
+            });
+        });
+
+        println!();
+        print_histogram(&format!("append_shared ({}B)", size), &hist);
+    }
 
     group.finish();
 }
@@ -113,13 +101,17 @@ fn latency_append_shared(c: &mut Criterion) {
 
 fn latency_resolve(c: &mut Criterion) {
     let payload_sizes = [64usize, 4_096, 65_536];
-
     let mut group = c.benchmark_group("latency/resolve");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(10));
 
-    group.bench_function("hdr_histogram", |b| {
-        b.iter(|| {
-            for &size in &payload_sizes {
-                let data = vec![0xBBu8; size];
+    for &size in &payload_sizes {
+        let data = vec![0xBBu8; size];
+        let mut hist = new_histogram();
+
+        group.bench_function(format!("{}B_hot", size), |b| {
+            b.iter_custom(|iters| {
                 let namespace = ns(&format!("res_{}", size));
                 cleanup(&namespace);
                 let store = Arc::new(
@@ -127,34 +119,31 @@ fn latency_resolve(c: &mut Criterion) {
                         .expect("new_shared failed"),
                 );
 
-                // Pre-write one handle — we resolve the same one repeatedly (hot cache)
                 let handle: OverflowHandle = store.append_shared(&data).unwrap();
 
-                // Warm up
                 for _ in 0..WARMUP_OPS {
                     let _ = store.resolve(&handle);
                 }
 
-                let mut hist = new_histogram();
-
-                for _ in 0..SAMPLE_OPS {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
                     let t0 = Instant::now();
-                    let result = store.resolve(&handle);
-                    let elapsed_ns = t0.elapsed().as_nanos() as u64;
-                    criterion::black_box(result);
-                    hist.record(elapsed_ns.min(10_000_000_000)).unwrap();
+                    let r = store.resolve(&handle);
+                    let elapsed = t0.elapsed();
+                    total += elapsed;
+                    criterion::black_box(r);
+                    hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
                 }
-
-                print_histogram(
-                    &format!("resolve ({}B, hot)", size),
-                    &hist,
-                );
 
                 drop(store);
                 cleanup(&namespace);
-            }
-        })
-    });
+                total
+            });
+        });
+
+        println!();
+        print_histogram(&format!("resolve ({}B, hot)", size), &hist);
+    }
 
     group.finish();
 }
@@ -164,9 +153,14 @@ fn latency_resolve(c: &mut Criterion) {
 fn latency_acknowledge(c: &mut Criterion) {
     let data = vec![0u8; 4_096];
     let mut group = c.benchmark_group("latency/acknowledge_shared");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(10));
 
-    group.bench_function("hdr_histogram", |b| {
-        b.iter(|| {
+    let mut hist = new_histogram();
+
+    group.bench_function("4KB", |b| {
+        b.iter_custom(|iters| {
             let namespace = ns("ack");
             cleanup(&namespace);
             let store = Arc::new(
@@ -174,47 +168,51 @@ fn latency_acknowledge(c: &mut Criterion) {
                     .expect("new_shared failed"),
             );
 
-            // Pre-write handles to ack
-            let handles: Vec<OverflowHandle> = (0..SAMPLE_OPS + WARMUP_OPS)
+            // Cap pre-allocation to prevent runaway /dev/shm usage when Criterion
+            // passes large iters for fast ops like ack (nanosecond-class latency).
+            let n = (iters.min(10_000) + WARMUP_OPS as u64) as usize;
+            let handles: Vec<OverflowHandle> = (0..n)
                 .map(|_| store.append_shared(&data).unwrap())
                 .collect();
 
-            // Warm up
             for h in handles.iter().take(WARMUP_OPS) {
                 let _ = store.acknowledge_shared(h);
             }
 
-            let mut hist = new_histogram();
-
+            let mut total = Duration::ZERO;
             for h in handles.iter().skip(WARMUP_OPS) {
                 let t0 = Instant::now();
-                let result = store.acknowledge_shared(h);
-                let elapsed_ns = t0.elapsed().as_nanos() as u64;
-                criterion::black_box(result);
-                hist.record(elapsed_ns.min(10_000_000_000)).unwrap();
+                let r = store.acknowledge_shared(h);
+                let elapsed = t0.elapsed();
+                total += elapsed;
+                criterion::black_box(r);
+                hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
             }
-
-            print_histogram("acknowledge_shared (4KB)", &hist);
 
             drop(store);
             cleanup(&namespace);
-        })
+            total
+        });
     });
 
+    println!();
+    print_histogram("acknowledge_shared (4KB)", &hist);
     group.finish();
 }
 
-// ── end-to-end round-trip: append → resolve latency ──────────────────────
-//
-// Measures the wall-clock time from writing a handle to reading it back.
-// This is the metric that matters for latency-sensitive consumers.
+// ── end-to-end round-trip: append → resolve ───────────────────────────────
 
 fn latency_roundtrip(c: &mut Criterion) {
     let data = vec![0xCCu8; 4_096];
     let mut group = c.benchmark_group("latency/roundtrip_append_resolve");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(15));
 
-    group.bench_function("hdr_histogram_4kb", |b| {
-        b.iter(|| {
+    let mut hist = new_histogram();
+
+    group.bench_function("4KB", |b| {
+        b.iter_custom(|iters| {
             let namespace = ns("rtt");
             cleanup(&namespace);
             let store = Arc::new(
@@ -222,31 +220,31 @@ fn latency_roundtrip(c: &mut Criterion) {
                     .expect("new_shared failed"),
             );
 
-            // Warm up
             for _ in 0..WARMUP_OPS {
                 let h = store.append_shared(&data).unwrap();
                 let _ = store.resolve(&h);
             }
 
-            let mut hist = new_histogram();
-
-            for _ in 0..SAMPLE_OPS {
+            let mut total = Duration::ZERO;
+            let ops = iters.min(SAMPLE_OPS as u64);
+            for _ in 0..ops {
                 let t0 = Instant::now();
                 let handle = store.append_shared(&data).unwrap();
                 let result = store.resolve(&handle);
-                let elapsed_ns = t0.elapsed().as_nanos() as u64;
+                let elapsed = t0.elapsed();
+                total += elapsed;
                 criterion::black_box((handle, result));
-                hist.record(elapsed_ns.min(10_000_000_000)).unwrap();
+                hist.record(elapsed.as_nanos().min(10_000_000_000) as u64).unwrap();
             }
-
-            println!();
-            print_histogram("roundtrip append+resolve (4KB)", &hist);
 
             drop(store);
             cleanup(&namespace);
-        })
+            total
+        });
     });
 
+    println!();
+    print_histogram("roundtrip append+resolve (4KB)", &hist);
     group.finish();
 }
 

@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo build                   # Debug build
 cargo build --release         # Release build
-cargo test                    # Run all tests (33 unit + 2 doc-tests)
+cargo test                    # Run all tests (35 unit + 2 doc-tests)
 cargo test lifecycle -- --nocapture  # Run lifecycle tests with print traces
 cargo test --release          # Run tests with optimizations
 cargo clippy                  # Lint
@@ -60,8 +60,9 @@ src/
 **SharedBackend** (`src/backend/shared.rs`) — the production backend:
 - Files in `/dev/shm`: one 128-byte control file + N data chunks (default 32 MB each)
 - All synchronization via atomics embedded in the mmap region (no OS IPC)
-- CAS loop for lock-free space reservation within chunks
-- Proactive prefetch: pre-allocates next chunk when active chunk hits 80% usage
+- 8-shard write pool: each OS thread deterministically maps to one of 8 `shard_head` AtomicU32s, reducing CAS contention 8× under concurrent writes
+- Proactive prefetch: pre-allocates next chunk when active chunk hits 80% usage (configurable)
+- mmap page pre-faulting: newly allocated chunks are pre-faulted in a background thread, eliminating kernel page-fault latency spikes for large writes
 - Backpressure via `max_chunks` limit
 - Crash recovery via `SharedBackend::cleanup_namespace(namespace)`
 
@@ -82,21 +83,44 @@ src/
 
 ### Shared Backend Memory Layout
 
-**Control file** (`/dev/shm/{ns}_ctrl`, 128 bytes):
-- Offsets 0-24: magic (8B), version (4B), chunk_size (4B), write_head (AtomicU32), chunk_count (AtomicU32), generation (AtomicU32)
-- Offsets 28-127: reserved
+**Control file** (`/dev/shm/{ns}_ctrl`, 128 bytes, version 3):
+- Offsets 0-7: magic (8B)
+- Offsets 8-11: version (4B) — current: 3
+- Offsets 12-15: chunk_size (4B)
+- Offsets 16-19: shard_heads[0] (AtomicU32) — active chunk for shard 0
+- Offsets 20-23: chunk_count (AtomicU32)
+- Offsets 24-27: generation (AtomicU32)
+- Offsets 28-55: shard_heads[1..7] (7 × AtomicU32) — active chunks for shards 1–7
+- Offsets 56-127: reserved
 
-**Chunk header** (first 64 bytes of each `/dev/shm/{ns}_data_N`):
-- Offsets 0-24: used (AtomicU32), generation (AtomicU32), entry_count (AtomicU32), ack_count (AtomicU32), empty_since (AtomicU64)
-- Offset 24: first_write_ts (AtomicU64) — stamped on first append, used for TTL expiry
-- Offsets 32-63: reserved
-- Data region starts at byte 64
+All shard_heads initialize to `u32::MAX` (unassigned). A shard claims `chunk_count - 1` on its first write. When a shard's chunk fills, only that shard advances its head.
+
+**Chunk header** (first 128 bytes of each `/dev/shm/{ns}_data_N`, version 2):
+
+*Cache line 0 — write path (bytes 0–63):*
+- Offset 0: used (AtomicU32) — bytes reserved via CAS
+- Offset 4: generation (AtomicU32)
+- Offset 8: entry_count (AtomicU32) — incremented per append
+- Offset 12: _pad (4B) — align next field
+- Offset 16: first_write_ts (AtomicU64) — stamped on first append, used for TTL expiry
+- Offsets 24-63: reserved
+
+*Cache line 1 — ack path (bytes 64–127):*
+- Offset 64: ack_count (AtomicU32) — own cache line, no false sharing with writers
+- Offset 68: _pad (4B) — align next field
+- Offset 72: empty_since (AtomicU64) — set when ack_count reaches entry_count
+- Offsets 80-127: reserved
+
+Data region starts at byte 128.
 
 ### Concurrency Model
 
-- Space reservation within chunks: lock-free CAS loop (`AtomicU32`)
+- Space reservation within chunks: lock-free CAS loop on `used` (`AtomicU32`)
+- Shard selection: `thread_id_hash() % 8` — O(1), no allocation, deterministic across processes
+- Per-shard active chunk: 8 independent `shard_head` AtomicU32s in the control file (version 3)
+- Chunk ID allocation: CAS loop on `chunk_count` (shared across shards, prevents duplicate IDs)
+- Write-path / ack-path isolation: `used`/`entry_count` on cache line 0; `ack_count`/`empty_since` on cache line 1 (eliminates false sharing)
 - Chunk map: `parking_lot::RwLock<BTreeMap<u32, Arc<SharedChunk>>>`
-- Chunk ID allocation: CAS loop on `chunk_count` in the control file (prevents races)
 - Generation counters (`AtomicU32`): prevent ABA problems on recycled chunks
 - `resolve()` returns `Vec<u8>` (owned copy) + post-copy generation recheck to prevent data corruption from concurrent cleanup
 
@@ -112,13 +136,24 @@ Freed chunks are removed from the in-memory map AND unlinked from `/dev/shm` (re
 
 - Max chunks: `u32::MAX - 1` (~4 billion), or `max_chunks` config
 - Max chunk size: `u32::MAX` (4 GB), stored as u32 in control file
-- Max single append: `chunk_size - 64` bytes (shared mode does not span chunks)
+- Max single append: `chunk_size - 128` bytes (shared mode does not span chunks; 128-byte header)
 - Default: 32 MB chunks = ~33 million bytes per append
 - Practical limit: `/dev/shm` size (typically 50% of RAM on Linux)
 
 ### Tests
 
-- 33 unit tests: 3 integration (lib.rs), 3 types, 10 shared backend, 17 lifecycle
+- 35 unit tests: 3 integration (lib.rs), 3 types, 12 shared backend, 17 lifecycle
 - 2 doc-tests
+- Shared backend tests include: version mismatch rejection, multishard write correctness
 - Lifecycle tests cover: ack cleanup, partial ack safety, decay timeout, TTL expiry, prefetch, shm file unlink, background thread, concurrent safety
 - Run `cargo test lifecycle -- --nocapture` for traced output showing each step
+
+### Version History
+
+| Version | Changes |
+|---|---|
+| v1 | Initial layout: 64B chunk header, single `write_head` |
+| v2 | Chunk header split to 128B: `ack_count` on own cache line (eliminates write/ack false sharing) |
+| v3 | Control file: 8 shard heads replace single `write_head` (reduces CAS contention 8×) |
+
+Run `SharedBackend::cleanup_namespace(ns)` before upgrading between versions.

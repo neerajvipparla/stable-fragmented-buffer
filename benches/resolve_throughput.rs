@@ -144,8 +144,17 @@ fn bench_resolve_cold(c: &mut Criterion) {
 // The attacher doesn't own the chunks — tests that the lazy chunk-mapping
 // path (`get_or_map_chunk`) doesn't add overhead once chunks are warm.
 
-fn bench_resolve_attacher(c: &mut Criterion) {
-    let mut group = c.benchmark_group("resolve/attacher");
+// ── Warm attacher resolve: chunk already mapped at attach time ────────────
+//
+// Both creator and attacher are in the same process (simulating the attacher
+// pattern). The chunk is eagerly mapped by attach() before b.iter() starts,
+// so every resolve hits the BTreeMap fast path. This measures steady-state
+// resolve with no chunk-discovery overhead.
+//
+// For cold chunk discovery latency, see benches/cross_process_ipc.rs.
+
+fn bench_resolve_attacher_warm(c: &mut Criterion) {
+    let mut group = c.benchmark_group("resolve/attacher_warm");
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(6));
     group.sample_size(100);
@@ -154,28 +163,24 @@ fn bench_resolve_attacher(c: &mut Criterion) {
     let data = vec![0xCCu8; size];
     group.throughput(Throughput::Bytes(size as u64));
 
-    group.bench_function("4kb_attacher", |b| {
+    group.bench_function("4kb_warm_already_mapped", |b| {
         let namespace = ns("attacher");
         cleanup(&namespace);
 
-        // Creator (producer side)
         let creator = Arc::new(
             PinnedBlobStore::new_shared(Config::default(), &namespace, CHUNK_SIZE)
                 .expect("creator failed"),
         );
 
-        // Pre-write one handle
         let handle = creator.append_shared(&data).unwrap();
 
-        // Attacher (consumer side) — separate store instance, same namespace
+        // Attacher maps the chunk eagerly in attach() — all resolves are warm
         let attacher = Arc::new(
             PinnedBlobStore::attach_shared(Config::default(), &namespace)
                 .expect("attach failed"),
         );
 
-        b.iter(|| {
-            criterion::black_box(attacher.resolve(&handle))
-        });
+        b.iter(|| criterion::black_box(attacher.resolve(&handle)));
 
         drop(attacher);
         drop(creator);
@@ -189,6 +194,6 @@ criterion_group!(
     benches,
     bench_resolve_hot,
     bench_resolve_cold,
-    bench_resolve_attacher,
+    bench_resolve_attacher_warm,
 );
 criterion_main!(benches);

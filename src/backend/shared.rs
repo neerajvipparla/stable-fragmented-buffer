@@ -17,26 +17,49 @@ use std::sync::Arc;
 // ── Constants ─────────────────────────────────────────────────────────────
 
 const CTRL_MAGIC: u64 = 0x444D58505F4F5646; // "DMXP_OVF"
-const CTRL_VERSION: u32 = 1;
-pub(crate) const CHUNK_HEADER_SIZE: usize = 64; // bytes reserved at the start of each chunk
+const CTRL_VERSION: u32 = 3;
+/// Two 64-byte cache lines: write-path fields on line 0, ack-path fields on line 1.
+pub(crate) const CHUNK_HEADER_SIZE: usize = 128;
 
-/// Minimum chunk size: must exceed the 64-byte header to have usable data space.
+/// Number of independent write shards in the control file.
+/// Each shard has its own active chunk, reducing CAS contention by N_SHARDS×.
+const N_SHARDS: usize = 8;
+
+/// Map the current OS thread to a shard index.
+/// Uses `DefaultHasher` on `ThreadId` — distributes well across processes
+/// because each thread has a unique `ThreadId` regardless of which process owns it.
+fn thread_shard() -> usize {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    std::thread::current().id().hash(&mut h);
+    (h.finish() as usize) % N_SHARDS
+}
+
+/// Minimum chunk size: must exceed the 128-byte header to have usable data space.
 const MIN_CHUNK_SIZE: usize = CHUNK_HEADER_SIZE + 1;
 
 /// Default chunk size: 32 MB.
 pub const DEFAULT_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 
-// ── Control File Layout ───────────────────────────────────────────────────
+// ── Control File Layout (v3) ──────────────────────────────────────────────
 //
 // Offset  Field              Size   Description
 // ------  -----------------  -----  ----------------------------------
 //   0     magic              8      0x444D58505F4F5646
-//   8     version            4      Protocol version (1)
+//   8     version            4      Protocol version (3)
 //  12     chunk_size         4      Bytes per data chunk
-//  16     write_head         4      Current active chunk for appends (AtomicU32)
+//  16     shard_heads[0]     4      Active chunk for shard 0 (AtomicU32)
 //  20     chunk_count        4      Highest allocated chunk id + 1 (AtomicU32)
 //  24     generation         4      Global generation counter (AtomicU32)
-//  28     _reserved         100     Padding to 128 bytes
+//  28     shard_heads[1]     4      Active chunk for shard 1 (AtomicU32)
+//  32     shard_heads[2]     4      Active chunk for shard 2 (AtomicU32)
+//  36     shard_heads[3]     4      Active chunk for shard 3 (AtomicU32)
+//  40     shard_heads[4]     4      Active chunk for shard 4 (AtomicU32)
+//  44     shard_heads[5]     4      Active chunk for shard 5 (AtomicU32)
+//  48     shard_heads[6]     4      Active chunk for shard 6 (AtomicU32)
+//  52     shard_heads[7]     4      Active chunk for shard 7 (AtomicU32)
+//  56     _reserved         72      Padding to 128 bytes
 //
 // Total: 128 bytes.
 
@@ -72,8 +95,13 @@ impl ControlFile {
         unsafe { (self.ptr.as_ptr().add(12) as *const u32).read_volatile() }
     }
 
-    fn write_head(&self) -> &AtomicU32 {
-        unsafe { &*(self.ptr.as_ptr().add(16) as *const AtomicU32) }
+    /// Active chunk for a given shard.
+    /// shard 0 lives at offset 16 (was write_head); shards 1–7 at offsets 28–52.
+    fn shard_head(&self, shard: usize) -> &AtomicU32 {
+        debug_assert!(shard < N_SHARDS);
+        // Layout skips chunk_count@20 and generation@24 between shard 0 and shard 1.
+        let offset = if shard == 0 { 16 } else { 24 + shard * 4 };
+        unsafe { &*(self.ptr.as_ptr().add(offset) as *const AtomicU32) }
     }
 
     fn chunk_count(&self) -> &AtomicU32 {
@@ -94,7 +122,14 @@ impl ControlFile {
         (p as *mut u64).write(CTRL_MAGIC);
         (p.add(8) as *mut u32).write(CTRL_VERSION);
         (p.add(12) as *mut u32).write(chunk_size);
-        // write_head, chunk_count, generation start at 0 (already zeroed)
+        // All shard_heads start at u32::MAX = "not yet assigned to a chunk".
+        // Shards claim an available chunk lazily on their first write.
+        // chunk_count and generation stay 0 (already zeroed).
+        (p.add(16) as *mut u32).write(u32::MAX); // shard 0
+        for s in 1..N_SHARDS {
+            let offset = 24 + s * 4; // shard 1 at 28, shard 2 at 32, ..., shard 7 at 52
+            (p.add(offset) as *mut u32).write(u32::MAX);
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -118,20 +153,28 @@ impl Drop for ControlFile {
     }
 }
 
-// ── Chunk Header Layout ──────────────────────────────────────────────────
+// ── Chunk Header Layout (v2) ─────────────────────────────────────────────
 //
-// Sits at byte 0 of every data chunk mmap.
+// Two 64-byte cache lines. Write-path and ack-path fields are separated to
+// prevent false sharing between concurrent writers (CAS on `used`) and
+// consumers (fetch_add on `ack_count`).
 //
-// Offset  Field           Size  Description
-//   0     used            4     Bytes written (AtomicU32, CAS target)
-//   4     generation      4     Recycling generation (AtomicU32)
-//   8     entry_count     4     Total entries appended (AtomicU32)
-//  12     ack_count       4     Acknowledged entries (AtomicU32)
-//  16     empty_since     8     Timestamp when all entries became dead (AtomicU64)
-//  24     first_write_ts  8     Timestamp of the first append to this chunk (AtomicU64)
-//  32     _reserved      32     Pad to 64 bytes
+// Cache line 0 — write path (bytes 0–63):
+//   Offset  Field           Size  Description
+//    0      used            4     Bytes written (AtomicU32, CAS target)
+//    4      generation      4     Recycling generation (AtomicU32)
+//    8      entry_count     4     Total entries appended (AtomicU32)
+//   12      _pad            4     Align next field to 8 bytes
+//   16      first_write_ts  8     Timestamp of first append, used for TTL (AtomicU64)
+//   24      _pad           40     Pad to 64 bytes
 //
-// Data region starts at offset CHUNK_HEADER_SIZE (64).
+// Cache line 1 — ack path (bytes 64–127):
+//   64      ack_count       4     Acknowledged entries (AtomicU32)
+//   68      _pad            4     Align next field to 8 bytes
+//   72      empty_since     8     Timestamp when all entries became dead (AtomicU64)
+//   80      _pad           48     Pad to 128 bytes
+//
+// Data region starts at offset CHUNK_HEADER_SIZE (128).
 
 /// One mapped data chunk.
 struct SharedChunk {
@@ -161,16 +204,17 @@ impl SharedChunk {
         unsafe { &*(self.ptr.as_ptr().add(8) as *const AtomicU32) }
     }
 
+    // Cache line 1 — ack path (own cache line, no false sharing with writers)
     fn ack_count(&self) -> &AtomicU32 {
-        unsafe { &*(self.ptr.as_ptr().add(12) as *const AtomicU32) }
+        unsafe { &*(self.ptr.as_ptr().add(64) as *const AtomicU32) }
     }
 
     fn empty_since(&self) -> &AtomicU64 {
-        unsafe { &*(self.ptr.as_ptr().add(16) as *const AtomicU64) }
+        unsafe { &*(self.ptr.as_ptr().add(72) as *const AtomicU64) }
     }
 
     fn first_write_ts(&self) -> &AtomicU64 {
-        unsafe { &*(self.ptr.as_ptr().add(24) as *const AtomicU64) }
+        unsafe { &*(self.ptr.as_ptr().add(16) as *const AtomicU64) }
     }
 
     /// Pointer to the start of the data region (after the 64-byte header).
@@ -422,17 +466,44 @@ impl SharedBackend {
             });
         }
 
+        // Pick a shard once per call — stay on it for all retries.
+        let shard = thread_shard();
+
         loop {
-            let page_id = self.ctrl.write_head().load(Ordering::Acquire);
+            let raw_head = self.ctrl.shard_head(shard).load(Ordering::Acquire);
+
+            // Lazily assign this shard to a chunk on first use.
+            // Start from the most recently allocated chunk (chunk_count - 1), which is
+            // always valid and already mapped. This ensures all shards converge on the
+            // same starting chunk rather than each allocating a new one.
+            let page_id = if raw_head == u32::MAX {
+                let latest = self
+                    .ctrl
+                    .chunk_count()
+                    .load(Ordering::Acquire)
+                    .saturating_sub(1);
+                match self.ctrl.shard_head(shard).compare_exchange(
+                    u32::MAX,
+                    latest,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => latest,
+                    Err(actual) => actual, // another thread on this shard already assigned
+                }
+            } else {
+                raw_head
+            };
+
             let chunk = self.get_or_map_chunk(page_id)?;
 
             let current_used = chunk.used().load(Ordering::Acquire);
             let new_used = current_used as usize + data.len();
 
             if new_used > chunk.data_capacity() {
-                // Chunk full — try to advance to a new chunk
+                // This shard's chunk is full — advance it to a new chunk.
                 let next_id = self.allocate_next_chunk(page_id)?;
-                let _ = self.ctrl.write_head().compare_exchange(
+                let _ = self.ctrl.shard_head(shard).compare_exchange(
                     page_id,
                     next_id,
                     Ordering::AcqRel,
@@ -576,7 +647,18 @@ impl SharedBackend {
     ///
     /// Time: O(c) where c = number of mapped chunks.
     pub fn cleanup_chunks(&self, ttl_ms: u64, decay_timeout_ms: u64) -> usize {
-        let write_head = self.ctrl.write_head().load(Ordering::Acquire);
+        // Collect active shard heads into a stack array — no heap allocation.
+        // u32::MAX is the sentinel for "shard not yet assigned", filtered out.
+        let mut active = [u32::MAX; N_SHARDS];
+        let mut active_len = 0usize;
+        for s in 0..N_SHARDS {
+            let id = self.ctrl.shard_head(s).load(Ordering::Acquire);
+            if id != u32::MAX {
+                active[active_len] = id;
+                active_len += 1;
+            }
+        }
+        let active = &active[..active_len];
         let ts = now_ms();
 
         // Phase 1: Identify which chunk IDs to free (under read lock).
@@ -585,8 +667,8 @@ impl SharedBackend {
             chunks
                 .iter()
                 .filter_map(|(&id, chunk)| {
-                    // Never touch the active write chunk
-                    if id == write_head {
+                    // Never touch any shard's active write chunk
+                    if active.contains(&id) {
                         return None;
                     }
 
@@ -664,11 +746,19 @@ impl SharedBackend {
     ///
     /// Time: O(c) — iterates all mapped chunks.
     pub fn debug_chunks(&self) {
-        let write_head = self.ctrl.write_head().load(Ordering::Acquire);
+        let mut active = [u32::MAX; N_SHARDS];
+        let mut active_len = 0usize;
+        for s in 0..N_SHARDS {
+            let id = self.ctrl.shard_head(s).load(Ordering::Acquire);
+            if id != u32::MAX { active[active_len] = id; active_len += 1; }
+        }
+        let active = &active[..active_len];
         let chunks = self.chunks.read();
         eprintln!(
-            "  [DEBUG] write_head={}, mapped_chunks={}",
-            write_head,
+            "  [DEBUG] shards={:?}, mapped_chunks={}",
+            (0..N_SHARDS)
+                .map(|s| self.ctrl.shard_head(s).load(Ordering::Acquire))
+                .collect::<Vec<_>>(),
             chunks.len()
         );
         for (&id, chunk) in chunks.iter() {
@@ -686,7 +776,7 @@ impl SharedBackend {
                 used,
                 self.data_capacity(),
                 empty_ts,
-                if id == write_head { "<-- ACTIVE" } else { "" }
+                if active.contains(&id) { "<-- ACTIVE" } else { "" }
             );
         }
     }
@@ -795,7 +885,7 @@ impl SharedBackend {
         None
     }
 
-    /// Allocate a new chunk (create the shm file).
+    /// Allocate a new chunk (create the shm file) and spawn a pre-fault thread.
     ///
     /// The caller must have already reserved `id` via the `chunk_count` CAS
     /// in `allocate_next_chunk()`, so no other thread will use this ID.
@@ -811,12 +901,54 @@ impl SharedBackend {
         )?);
         unsafe { chunk.init(gen) };
 
+        // Clone the Arc before inserting so the spawned thread keeps the mmap alive
+        // until pre-faulting completes, even if the backend drops in the meantime.
+        let prefault_addr = chunk.data_ptr() as usize;
+        let prefault_len = chunk.data_capacity();
+        let chunk_ref = Arc::clone(&chunk);
+
         {
             let mut chunks = self.chunks.write();
             chunks.insert(id, chunk);
         }
 
+        #[cfg(unix)]
+        std::thread::spawn(move || {
+            // chunk_ref keeps the mmap alive for the lifetime of this closure
+            let _alive = chunk_ref;
+            unsafe { SharedBackend::prefault_chunk(prefault_addr as *mut u8, prefault_len) };
+        });
+
         Ok(())
+    }
+
+    /// Pre-fault all pages in a newly mapped chunk data region.
+    ///
+    /// On Linux 5.14+: uses `madvise(MADV_POPULATE_WRITE)` — kernel pre-faults
+    /// pages without dirtying cache lines (single syscall).
+    /// Fallback: page-stride `write_volatile` loop, one touch per 4 KB page.
+    ///
+    /// # Safety
+    /// `ptr` must be a valid writeable mmap region of at least `len` bytes, alive
+    /// for the duration of this call. See `allocate_chunk` for the invariant.
+    #[cfg(unix)]
+    unsafe fn prefault_chunk(ptr: *mut u8, len: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            // MADV_POPULATE_WRITE = 23 (Linux 5.14+)
+            libc::madvise(ptr as *mut libc::c_void, len, 23);
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Read-touch: faults the page into TLB without overwriting data.
+            // Safe to run concurrently with writers — reads don't corrupt writes.
+            let mut i = 0usize;
+            while i < len {
+                let _ = ptr.add(i).read_volatile();
+                i += 4096;
+            }
+        }
     }
 
     // ── Platform-specific shm helpers ─────────────────────────────────

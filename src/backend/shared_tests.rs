@@ -293,3 +293,79 @@ fn test_concurrent_lifecycle() {
         recycled
     );
 }
+
+// ── CAS shard pool ───────────────────────────────────────────────────────
+
+#[test]
+fn test_multishard_writes_all_resolve() {
+    let ns = test_namespace();
+    SharedBackend::cleanup_namespace(&ns).ok();
+
+    let backend = Arc::new(SharedBackend::create(&ns, 32 * 1024 * 1024, None).unwrap());
+
+    // 16 threads — exercises all 8 shards (≈2 threads per shard)
+    let thread_handles: Vec<_> = (0..16u8)
+        .map(|i| {
+            let backend = Arc::clone(&backend);
+            let data = vec![i; 4096];
+            std::thread::spawn(move || {
+                (0..100)
+                    .map(|_| backend.append(&data).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+
+    let all_handles: Vec<_> = thread_handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+
+    assert_eq!(all_handles.len(), 1600, "expected 16 × 100 handles");
+
+    // All handles must resolve — data must be readable from any chunk
+    for handle in &all_handles {
+        assert!(
+            backend.resolve(handle, 30_000).is_some(),
+            "handle failed to resolve: {:?}",
+            handle
+        );
+    }
+}
+
+// ── Version mismatch ─────────────────────────────────────────────────────
+
+#[test]
+fn test_version_mismatch_rejected() {
+    let ns = test_namespace();
+    SharedBackend::cleanup_namespace(&ns).ok();
+
+    // Create a valid store — keep it alive so shm files are not unlinked on drop
+    let backend = SharedBackend::create(&ns, 1024 * 1024, None).unwrap();
+
+    // Corrupt the version field (offset 8 in the control file) while creator is live
+    unsafe {
+        let ctrl_name = CString::new(format!("/{}_ctrl", ns)).unwrap();
+        let fd = libc::shm_open(ctrl_name.as_ptr(), libc::O_RDWR, 0o600);
+        assert!(fd >= 0, "shm_open failed to open control file");
+        let map_ptr = libc::mmap(
+            ptr::null_mut(),
+            128,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
+        assert_ne!(map_ptr, libc::MAP_FAILED, "mmap failed");
+        (map_ptr.add(8) as *mut u32).write(999); // write an unknown version
+        libc::munmap(map_ptr, 128);
+        libc::close(fd);
+    }
+
+    // attach must fail — version 999 is not the current CTRL_VERSION
+    let result = SharedBackend::attach(&ns, None);
+    assert!(result.is_err(), "expected version mismatch error, got Ok");
+
+    drop(backend); // unlinks shm files (is_creator=true)
+    SharedBackend::cleanup_namespace(&ns).ok();
+}

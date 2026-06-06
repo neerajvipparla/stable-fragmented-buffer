@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "cleanup_throughput"
 harness = false
+
+[[bench]]
+name = "cross_process_ipc"
+harness = false
