@@ -89,6 +89,9 @@ pub(super) struct LockFile {
 
 impl LockFile {
     pub(super) fn new(namespace: &str) -> Self {
+        // Before `kept` can be locked: a child forked while it is must know that it is a child.
+        // An error comes back when the first lock file is opened.
+        let _ = install_fork_handlers();
         Self {
             namespace: namespace.to_string(),
             kept: Mutex::new(None),
