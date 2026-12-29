@@ -459,20 +459,10 @@ impl Store {
     fn retire(&self, index: usize, chunk: &Chunk) -> bool {
         let (id, generation) = (chunk.id, chunk.generation);
         let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
-        // Winning this CAS is what makes us the one that frees it.
-        if !self
-            .ctrl
-            .swap_slot(index, Slot::Ready { id, generation }, Slot::Freeing { id, generation })
-        {
+        if !self.ctrl.begin_retirement(&lock, index, chunk) {
             return false;
         }
-        let usage = chunk.usage();
-        self.ctrl
-            .freed_entries
-            .fetch_add(u64::from(usage.entries()), Ordering::Relaxed);
-        self.ctrl
-            .freed_bytes
-            .fetch_add(u64::from(usage.used()), Ordering::Relaxed);
+        self.ctrl.settle_totals(&lock);
         self.finish_free(&lock, index, id, generation)
     }
 
@@ -514,6 +504,7 @@ impl Store {
     /// object. Always revalidate the exact observation after acquiring the lock.
     fn discard(&self, index: usize, observed: Slot) -> bool {
         let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
+        self.ctrl.settle_totals(&lock);
         let (id, generation) = match observed {
             Slot::Free => return false,
             Slot::Freeing { id, generation } => (id, generation),
@@ -1100,13 +1091,13 @@ impl SharedBackend {
     /// Statistics read from shared memory, so they cover every process.
     pub fn stats(&self) -> SharedStats {
         let ctrl: &Ctrl = &self.store.ctrl;
-        let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+        let (total_entries, total_bytes) = ctrl.freed_totals();
         let mut stats = SharedStats {
             chunk_size: self.store.chunk_size,
             max_chunks: Some(ctrl.max_chunks.load(Ordering::Relaxed)).filter(|&n| n != 0),
             live_chunks: self.chunk_count() as u32,
-            total_entries: load(&ctrl.freed_entries),
-            total_bytes: load(&ctrl.freed_bytes),
+            total_entries,
+            total_bytes,
             ..SharedStats::default()
         };
         for (_, chunk) in self.store.ready_chunks() {

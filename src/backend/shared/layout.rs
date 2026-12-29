@@ -54,7 +54,13 @@ pub(super) struct Ctrl {
     /// Totals from chunks already freed, so statistics cover the store's whole life.
     pub freed_entries: AtomicU64,
     pub freed_bytes: AtomicU64,
-    _pad2: [u64; 12],
+    /// One retirement at a time holds the namespace lock. Before its CAS
+    /// record the absolute totals that should replace the counters if it wins.
+    pending_index: AtomicU64, // slot + 1, zero if no transfer is pending
+    pending_free: AtomicU64,
+    pending_entries: AtomicU64,
+    pending_bytes: AtomicU64,
+    _pad2: [u64; 8],
 
     /// The chunk each shard writes to, or `NO_CHUNK`. Only a hint: writers check
     /// the chunk itself, so a wrong value costs a retry and nothing else.
@@ -160,6 +166,58 @@ impl Ctrl {
                 Ordering::Acquire,
             )
             .is_ok()
+    }
+
+    /// The directory CAS commits the prepared totals. Readers can use them
+    /// immediately, even if the retiring process never runs again.
+    pub(super) fn freed_totals(&self) -> (u64, u64) {
+        let index = self.pending_index.load(Ordering::Acquire).wrapping_sub(1);
+        if index < DIR_SLOTS as u64
+            && self.slots[index as usize].load(Ordering::Acquire)
+                == self.pending_free.load(Ordering::Relaxed)
+        {
+            return (
+                self.pending_entries.load(Ordering::Relaxed),
+                self.pending_bytes.load(Ordering::Relaxed),
+            );
+        }
+        (
+            self.freed_entries.load(Ordering::Relaxed),
+            self.freed_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Replay is idempotent even after a crash between the two stores.
+    /// Must precede any reuse of the journal or the freeing slot.
+    pub(super) fn settle_totals(&self, _lock: &NamespaceLock) {
+        if self.pending_index.load(Ordering::Acquire) != 0 {
+            let (entries, bytes) = self.freed_totals();
+            self.freed_entries.store(entries, Ordering::Relaxed);
+            self.freed_bytes.store(bytes, Ordering::Relaxed);
+            self.pending_index.store(0, Ordering::Release);
+        }
+    }
+
+    pub(super) fn begin_retirement(
+        &self,
+        lock: &NamespaceLock,
+        index: usize,
+        chunk: &Chunk,
+    ) -> bool {
+        self.settle_totals(lock);
+        let (id, generation) = (chunk.id, chunk.generation);
+        let ready = Slot::Ready { id, generation };
+        if self.slot(index) != ready {
+            return false;
+        }
+        let freeing = Slot::Freeing { id, generation };
+        let usage = chunk.usage();
+        let (entries, bytes) = self.freed_totals();
+        self.pending_entries.store(entries + u64::from(usage.entries()), Ordering::Relaxed);
+        self.pending_bytes.store(bytes + u64::from(usage.used()), Ordering::Relaxed);
+        self.pending_free.store(freeing.pack(), Ordering::Relaxed);
+        self.pending_index.store(index as u64 + 1, Ordering::Release);
+        self.swap_slot(index, ready, freeing)
     }
 
     /// Slots in use, with their index.

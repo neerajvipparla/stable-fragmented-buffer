@@ -1184,6 +1184,40 @@ fn stale_chunk_can_be_freed_once_and_disappears_everywhere() {
 }
 
 #[test]
+fn lifetime_totals_survive_each_retirement_crash_point() {
+    for completed_stores in 0..=2 {
+        let ns = test_namespace();
+        let b = SharedBackend::create(&ns, HEADER + 100, None).unwrap();
+        let h = b.append_on(0, &[0; 60]).unwrap();
+        b.append_on(0, &[1; 50]).unwrap();
+        assert!(b.acknowledge(&h));
+        assert_eq!(b.cleanup_chunks(None, 0), 1);
+
+        let (index, chunk) = b.store.ready_chunks().next().unwrap();
+        chunk.seal();
+        let ctrl = &b.store.ctrl;
+        let lock = NamespaceLock::acquire(&ns).unwrap();
+        assert!(ctrl.begin_retirement(&lock, index, &chunk));
+        if completed_stores >= 1 {
+            ctrl.freed_entries.store(2, Ordering::SeqCst);
+        }
+        if completed_stores == 2 {
+            ctrl.freed_bytes.store(110, Ordering::SeqCst);
+        }
+        drop(lock); // crash before clearing the pending transfer
+        let other = SharedBackend::attach(&ns, None).unwrap();
+        for _ in 0..3 {
+            let stats = other.stats();
+            assert_eq!((stats.total_entries, stats.total_bytes), (2, 110));
+            other.cleanup_chunks(None, 0);
+        }
+        assert_eq!(other.chunk_count(), 0);
+        assert_eq!(ctrl.freed_entries.load(Ordering::Acquire), 2);
+        assert_eq!(ctrl.freed_bytes.load(Ordering::Acquire), 110);
+    }
+}
+
+#[test]
 fn stats_cover_every_user_and_freed_chunks() {
     let ns = test_namespace();
     let a = SharedBackend::create(&ns, HEADER + 100, Some(9)).unwrap();
