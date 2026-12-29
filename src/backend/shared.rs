@@ -31,7 +31,7 @@ use crate::types::{
 };
 use layout::{
     Chunk, Ctrl, CtrlFile, Slot, CTRL_CLOSED, CTRL_MAGIC, CTRL_READY, CTRL_VERSION, DIR_SLOTS,
-    NO_CHUNK, N_SHARDS,
+    MAX_GENERATION, NO_CHUNK, N_SHARDS,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use shm::{Mapping, NamespaceLock, ShmError};
@@ -354,9 +354,13 @@ impl Store {
             let lock = self.lock_for_creation()?;
             let seq = self.ctrl.next_seq.fetch_add(1, Ordering::Relaxed);
             let id = (seq % self.id_modulus) as u32;
-            let generation = (seq / self.id_modulus + 1) as u32;
-
-            let Some(claim) = self.claim_slot(&lock, index, id) else {
+            let generation = seq / self.id_modulus + 1;
+            // Never truncate a generation into a previously used identity.
+            if generation > MAX_GENERATION {
+                return Err(BlobError::OutOfMemory);
+            }
+            let generation = generation as u32;
+            let Some(claim) = self.claim_slot(&lock, index, id, generation) else {
                 continue;
             };
 
@@ -389,11 +393,20 @@ impl Store {
 
     /// Only publish a recoverable claim after checking for ID wrap. The
     /// namespace lock excludes other claimants until the name exists.
-    fn claim_slot(&self, _lock: &NamespaceLock, index: usize, id: u32) -> Option<Slot> {
-        if self.ctrl.occupied().any(|(_, s)| s.id() == Some(id)) {
+    fn claim_slot(
+        &self,
+        _lock: &NamespaceLock,
+        index: usize,
+        id: u32,
+        generation: u32,
+    ) -> Option<Slot> {
+        if self.ctrl.slot(index) != Slot::Free
+            || self.ctrl.occupied().any(|(_, s)| s.id() == Some(id))
+        {
             return None;
         }
-        let claim = Slot::Allocating { id, since: Slot::clock(now_ms()) };
+        let claim = Slot::Allocating { id, generation };
+        self.ctrl.allocation_ms[index].store(now_ms(), Ordering::Relaxed);
         self.ctrl.swap_slot(index, Slot::Free, claim).then_some(claim)
     }
 
@@ -474,7 +487,10 @@ impl Store {
                     self.finish_free(index, id);
                     settled = true;
                 }
-                Slot::Allocating { id, since } if Slot::elapsed(since, now) > timeout => {
+                Slot::Allocating { id, .. }
+                    if now.saturating_sub(self.ctrl.allocation_ms[index].load(Ordering::Relaxed))
+                        > timeout =>
+                {
                     // The allocator must have finished creating the name.
                     let Ok(_lock) = NamespaceLock::acquire(&self.namespace) else { continue };
                     if self.ctrl.swap_slot(index, slot, Slot::Freeing { id }) {
@@ -850,7 +866,9 @@ impl SharedBackend {
         if let Some(map) = map {
             match read_magic_and_version(&map) {
                 (CTRL_MAGIC, CTRL_VERSION) => {
-                    if let Some(ctrl) = CtrlFile::new(map) {
+                    if map.len() < CtrlFile::SIZE {
+                        unlink_preliminary_v4(&map, namespace);
+                    } else if let Some(ctrl) = CtrlFile::new(map) {
                         unlink_all_chunks(&ctrl);
                     }
                 }
@@ -1100,6 +1118,27 @@ fn read_magic_and_version(map: &Mapping) -> (u64, u32) {
             (*p.cast::<AtomicU64>()).load(Ordering::Acquire),
             (*p.add(8).cast::<AtomicU32>()).load(Ordering::Acquire),
         )
+    }
+}
+
+/// Earlier builds of v4 ended immediately after the directory and used
+/// namespace-based names. Never cast their smaller mapping to the new Ctrl.
+fn unlink_preliminary_v4(map: &Mapping, namespace: &str) {
+    let slots = std::mem::offset_of!(Ctrl, slots);
+    if map.len() < slots + DIR_SLOTS * 8 {
+        return;
+    }
+    // SAFETY: the common prefix and all 8-byte slots fit and are aligned.
+    unsafe {
+        let state = map.as_ptr().add(std::mem::offset_of!(Ctrl, state));
+        (*state.cast::<AtomicU32>()).store(CTRL_CLOSED, Ordering::Release);
+        let directory = map.as_ptr().add(slots).cast::<AtomicU64>();
+        for index in 0..DIR_SLOTS {
+            let word = (*directory.add(index)).load(Ordering::Acquire);
+            if word >> 62 != 0 {
+                shm::unlink(&legacy_chunk_name(namespace, word as u32));
+            }
+        }
     }
 }
 

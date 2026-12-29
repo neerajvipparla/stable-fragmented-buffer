@@ -591,7 +591,7 @@ fn own_limit_is_stricter_only_for_this_process() {
 fn slots_of_processes_that_died_midway_are_recovered() {
     let ns = test_namespace();
     let b = SharedBackend::create(&ns, HEADER + 64, Some(3)).unwrap();
-    let long_ago = Slot::clock(now_ms() - 60_000);
+    let long_ago = now_ms() - 60_000;
     let ctrl = &b.store.ctrl;
     b.append(&[1; 60]).unwrap();
 
@@ -610,8 +610,9 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     }
     let dead = Slot::Allocating {
         id: 100,
-        since: long_ago,
+        generation: 1,
     };
+    ctrl.allocation_ms[1].store(long_ago, Ordering::SeqCst);
     ctrl.slots[1].store(dead.pack(), Ordering::SeqCst);
     ctrl.slots[2].store(Slot::Freeing { id: 101 }.pack(), Ordering::SeqCst);
     assert_eq!(b.chunk_count(), 3);
@@ -632,7 +633,7 @@ fn wrapped_id_never_publishes_a_tentative_claim() {
     let h = b.append(b"live").unwrap();
     let index = b.store.prepare_allocation(now_ms()).unwrap();
     let lock = b.store.lock_for_creation().unwrap();
-    assert!(b.store.claim_slot(&lock, index, h.page_id).is_none());
+    assert!(b.store.claim_slot(&lock, index, h.page_id, 2).is_none());
     assert_eq!(b.store.ctrl.slot(index), Slot::Free);
     drop(lock);
 
@@ -642,12 +643,34 @@ fn wrapped_id_never_publishes_a_tentative_claim() {
 }
 
 #[test]
+fn week_old_allocation_is_recovered_on_reopen() {
+    let ns = test_namespace();
+    let b = SharedBackend::create_with(&ns, HEADER + 64, 1.0, persistent(Some(2), 0)).unwrap();
+    let index = b.store.prepare_allocation(now_ms()).unwrap();
+    let lock = b.store.lock_for_creation().unwrap();
+    b.store.claim_slot(&lock, index, 42, 1).unwrap();
+    drop(lock);
+    let since = &b.store.ctrl.allocation_ms[index];
+    since.store(now_ms() + 1000, Ordering::SeqCst);
+    assert!(!b.store.settle_slots(now_ms()));
+    since.store(now_ms() - 7 * 86_400_000, Ordering::SeqCst);
+    drop(b);
+
+    let reopened = SharedBackend::attach(&ns, None).unwrap();
+    reopened.append(&[1; 60]).unwrap();
+    reopened.append(&[2; 60]).unwrap();
+    assert_eq!(reopened.stats().entries, 2);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+}
+
+#[test]
 fn a_running_allocation_is_left_alone() {
     let b = SharedBackend::create(&test_namespace(), HEADER + 64, Some(2)).unwrap();
     let busy = Slot::Allocating {
         id: 9,
-        since: Slot::clock(now_ms()),
+        generation: 1,
     };
+    b.store.ctrl.allocation_ms[1].store(now_ms(), Ordering::SeqCst);
     b.store.ctrl.slots_used.store(2, Ordering::SeqCst);
     assert!(b.store.ctrl.swap_slot(1, Slot::Free, busy));
     b.append(&[1; 60]).unwrap();
@@ -785,6 +808,26 @@ fn half_made_store_cannot_be_opened() {
 }
 
 #[test]
+fn preliminary_v4_is_refused_and_can_be_cleaned_up() {
+    let ns = test_namespace();
+    let old_size = std::mem::offset_of!(Ctrl, allocation_ms);
+    let ctrl = Mapping::create(&ctrl_name(&ns), old_size).unwrap();
+    let name = legacy_chunk_name(&ns, 13);
+    Mapping::create(&name, HEADER + 64).unwrap();
+    // SAFETY: these aligned fields belong to the original v4 prefix.
+    unsafe {
+        ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+        ctrl.as_ptr().add(8).cast::<u32>().write(4);
+        ctrl.as_ptr().add(16).cast::<u32>().write(1);
+        ctrl.as_ptr().add(512).cast::<u64>().write(2 << 62 | 13);
+    }
+    assert!(matches!(SharedBackend::attach(&ns, None), Err(BlobError::IncompatibleVersion)));
+    assert!(exists(&name));
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    assert!(!exists(&name));
+}
+
+#[test]
 fn version_3_store_is_refused_untouched_and_can_be_deleted() {
     let ns = test_namespace();
     let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
@@ -879,7 +922,7 @@ fn deletion_cancels_pending_creation_and_publication() {
     let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
     let ctrl = &b.store.ctrl;
     let slot = b.store.prepare_allocation(now_ms()).unwrap();
-    let claim = Slot::Allocating { id: 1, since: Slot::clock(now_ms()) };
+    let claim = Slot::Allocating { id: 1, generation: 1 };
     let lock = b.store.lock_for_creation().unwrap();
     assert!(ctrl.swap_slot(slot, Slot::Free, claim));
     let name = b.chunk_object_name(1);

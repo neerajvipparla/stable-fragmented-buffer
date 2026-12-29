@@ -24,7 +24,9 @@ pub(super) const NO_CHUNK: u32 = u32::MAX;
 // ── Control file ──────────────────────────────────────────────────────────
 
 // 0 = being created.
-pub(super) const CTRL_READY: u32 = 1;
+// Distinct from the preliminary v4 marker (1): old clients cannot safely
+// participate in the revised directory and naming protocol.
+pub(super) const CTRL_READY: u32 = 0x5346_4204;
 /// The store was deleted. Processes still attached must not add chunks to it.
 pub(super) const CTRL_CLOSED: u32 = 2;
 
@@ -63,13 +65,15 @@ pub(super) struct Ctrl {
     /// means only the first N slots may be used, so there is no separate count
     /// that a crash could leave wrong.
     pub slots: [AtomicU64; DIR_SLOTS],
+    /// Published before the allocation claim under the namespace lock.
+    pub allocation_ms: [AtomicU64; DIR_SLOTS],
 }
 
 const _: () = {
     assert!(offset_of!(Ctrl, next_seq) == 128);
     assert!(offset_of!(Ctrl, shard_heads) == 256);
     assert!(offset_of!(Ctrl, slots) == 512);
-    assert!(size_of::<Ctrl>() == 512 + DIR_SLOTS * 8);
+    assert!(size_of::<Ctrl>() == 512 + DIR_SLOTS * 16);
 };
 
 /// The mapped control file.
@@ -103,19 +107,18 @@ impl std::ops::Deref for CtrlFile {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Slot {
     Free,
-    /// `since` is a 30-bit millisecond clock.
-    Allocating { id: u32, since: u32 },
+    Allocating { id: u32, generation: u32 },
     Ready { id: u32 },
     Freeing { id: u32 },
 }
 
-const TIME_MASK: u64 = (1 << 30) - 1;
+pub(super) const MAX_GENERATION: u64 = (1 << 30) - 1;
 
 impl Slot {
     pub(super) fn pack(self) -> u64 {
         match self {
             Slot::Free => 0,
-            Slot::Allocating { id, since } => 1 << 62 | u64::from(since) << 32 | u64::from(id),
+            Slot::Allocating { id, generation } => 1 << 62 | u64::from(generation) << 32 | u64::from(id),
             Slot::Ready { id } => 2 << 62 | u64::from(id),
             Slot::Freeing { id } => 3 << 62 | u64::from(id),
         }
@@ -127,7 +130,7 @@ impl Slot {
             0 => Slot::Free,
             1 => Slot::Allocating {
                 id,
-                since: (word >> 32 & TIME_MASK) as u32,
+                generation: (word >> 32 & MAX_GENERATION) as u32,
             },
             2 => Slot::Ready { id },
             _ => Slot::Freeing { id },
@@ -141,21 +144,6 @@ impl Slot {
         }
     }
 
-    pub(super) fn clock(now_ms: u64) -> u32 {
-        (now_ms & TIME_MASK) as u32
-    }
-
-    /// Milliseconds from `since` to `now_ms`, or 0 if `since` is later: another process
-    /// may have read the clock just after us.
-    pub(super) fn elapsed(since: u32, now_ms: u64) -> u64 {
-        let ms = now_ms.wrapping_sub(u64::from(since)) & TIME_MASK;
-        // Half the range (6 days) or more means it wrapped below zero.
-        if ms > TIME_MASK / 2 {
-            0
-        } else {
-            ms
-        }
-    }
 }
 
 impl Ctrl {
