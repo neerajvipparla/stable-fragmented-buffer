@@ -946,7 +946,9 @@ impl SharedBackend {
                     // AtomicU32 with the number of chunk IDs at offset 20.
                     let count = unsafe { &*map.as_ptr().add(20).cast::<AtomicU32>() }
                         .load(Ordering::Acquire);
-                    for id in 0..count.min(1 << 20) {
+                    // All of them: version 3 never reused IDs, and without the control
+                    // file the rest could not be found. Slow only for huge counts.
+                    for id in 0..count {
                         shm::unlink(&legacy_chunk_name(namespace, id));
                     }
                 }

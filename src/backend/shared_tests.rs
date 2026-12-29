@@ -942,6 +942,27 @@ fn legacy_stores_with_long_names_can_be_removed() {
 }
 
 #[test]
+fn legacy_chunks_with_high_ids_are_removed() {
+    // Version 3 never reused IDs, so a long-running store's live chunks can have any.
+    let ns = test_namespace();
+    let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+    let high = (1 << 20) + 2;
+    // SAFETY: aligned fields of a fresh version 3 control file.
+    unsafe {
+        ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+        ctrl.as_ptr().add(8).cast::<u32>().write(3);
+        ctrl.as_ptr().add(20).cast::<u32>().write(high + 1);
+    }
+    let name = legacy_chunk_name(&ns, high);
+    Mapping::create(&name, 4096).unwrap();
+
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    let left = exists(&name);
+    shm::unlink(&name);
+    assert!(!left);
+}
+
+#[test]
 fn store_id_is_checked() {
     let ns = test_namespace();
     let _a = SharedBackend::create_with(
