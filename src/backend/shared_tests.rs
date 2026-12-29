@@ -1203,24 +1203,29 @@ fn prefetch_threshold_is_honoured_on_create_and_open() {
 }
 
 #[test]
-fn shared_prefault_preserves_concurrent_writes() {
-    let page = shm::page_size();
-    let b = SharedBackend::create(&test_namespace(), HEADER + page * 16, None).unwrap();
-    let chunk = b.store.chunk(0).unwrap().unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..32 {
-                chunk.prefault_shared();
+fn shared_prefault_never_touches_the_pages() {
+    // Writers may be copying into a published chunk, so even a read would race.
+    // With access removed, any touch by us kills the child; kernel hints don't.
+    let name = test_namespace();
+    let len = shm::page_size() * 4;
+    let map = Mapping::create(&name, len).unwrap();
+    shm::unlink(&name);
+    let mut status = 0;
+    // SAFETY: the child changes and prefaults only its own copy of the mapping,
+    // then exits.
+    unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            if libc::mprotect(map.as_ptr().cast(), len, libc::PROT_NONE) != 0 {
+                libc::_exit(1);
             }
-        });
-        for value in 1..=12 {
-            let data = vec![value; page];
-            let handle = b.append(&data).unwrap();
-            assert_eq!(b.resolve(&handle, None).unwrap(), data);
+            map.prefault_shared();
+            libc::_exit(0);
         }
-    });
-    assert_eq!(chunk.read(0, (page * 12) as u32).unwrap(),
-               (1..=12).flat_map(|v| vec![v; page]).collect::<Vec<_>>());
+        assert!(child > 0);
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status}");
 }
 
 #[test]
