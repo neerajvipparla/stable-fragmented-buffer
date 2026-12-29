@@ -88,13 +88,59 @@ impl NamespaceLock {
     }
 }
 
+/// It must be the same for every process that can open the store, so it doesn't depend
+/// on `$HOME`, which `sudo` and service managers change.
 fn lock_dir() -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     return Ok(PathBuf::from("/dev/shm"));
     #[cfg(not(target_os = "linux"))]
-    Ok(std::env::home_dir()
-        .ok_or_else(|| io::Error::other("no home directory for shared store locks"))?
-        .join("Library/Application Support/stable-fragmented-buffer"))
+    {
+        // The user database can be slow to ask.
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        if let Some(dir) = DIR.get() {
+            return Ok(dir.clone());
+        }
+        let dir = home_dir()?.join("Library/Application Support/stable-fragmented-buffer");
+        Ok(DIR.get_or_init(|| dir).clone())
+    }
+}
+
+/// The user's home directory from the user database.
+#[cfg(not(target_os = "linux"))]
+fn home_dir() -> io::Result<PathBuf> {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: an all-zero `passwd` is valid; it is only read if the call fills it in.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: all pointers are valid, and `buf.len()` is the real length.
+    let code = unsafe {
+        let user = libc::geteuid();
+        libc::getpwuid_r(user, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found)
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    if found.is_null() || entry.pw_dir.is_null() {
+        return Err(io::Error::other("no home directory for shared store locks"));
+    }
+    // SAFETY: on success `pw_dir` is a C string inside `buf`, which is still alive.
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+#[test]
+fn the_lock_directory_does_not_depend_on_the_environment() {
+    let before = home_dir().unwrap();
+    let home = std::env::var_os("HOME");
+    std::env::set_var("HOME", "/nonexistent");
+    let during = home_dir().unwrap();
+    match home {
+        Some(home) => std::env::set_var("HOME", home),
+        None => std::env::remove_var("HOME"),
+    }
+    assert_eq!(before, during);
+    assert!(lock_dir().unwrap().starts_with(before));
 }
 
 /// Open a lock file, creating the directory if this is the first one.
