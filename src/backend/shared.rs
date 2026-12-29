@@ -36,6 +36,7 @@ use layout::{
 use parking_lot::{Condvar, Mutex, RwLock};
 use shm::{Mapping, NamespaceLock, ShmError};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -75,10 +76,12 @@ fn thread_shard() -> usize {
     SHARD.try_with(|s| *s).unwrap_or(0)
 }
 
-/// A random, non-zero number.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher, RandomState};
-    RandomState::new().build_hasher().finish() | 1
+/// A random, non-zero number. Not `RandomState`: forked processes share its keys,
+/// and two stores with one instance would delete each other's chunks.
+fn random_u64() -> std::io::Result<u64> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_ne_bytes(bytes).max(1))
 }
 
 // ── Names ─────────────────────────────────────────────────────────────────
@@ -783,6 +786,8 @@ impl SharedBackend {
         if options.max_chunks == Some(0) {
             return Err(BlobError::OutOfMemory);
         }
+        // Before anything exists, so that failing leaves nothing behind.
+        let instance = random_u64()?;
         let lock = NamespaceLock::acquire(namespace)?;
         let map = Mapping::create(&ctrl_name(namespace), CtrlFile::SIZE)?;
         // Can't be `None`: it was just created with this size.
@@ -794,7 +799,7 @@ impl SharedBackend {
         ctrl.max_chunks
             .store(options.max_chunks.unwrap_or(0), Ordering::Relaxed);
         ctrl.store_id.store(options.store_id, Ordering::Relaxed);
-        ctrl.instance.store(random_u64(), Ordering::Relaxed);
+        ctrl.instance.store(instance, Ordering::Relaxed);
         for head in &ctrl.shard_heads {
             head.store(NO_CHUNK, Ordering::Relaxed);
         }

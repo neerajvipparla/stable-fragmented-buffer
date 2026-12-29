@@ -966,6 +966,35 @@ fn legacy_chunks_with_high_ids_are_removed() {
 }
 
 #[test]
+fn forked_processes_get_different_instances() {
+    // Both children start with a copy of whatever the parent has already set up.
+    random_u64().unwrap();
+    let _ = std::collections::HashMap::<u8, u8>::new();
+    let value_in_child = || {
+        let mut fds = [0; 2];
+        let mut bytes = [0u8; 8];
+        // SAFETY: `fds` has room for both ends. The child only reads a device,
+        // writes to the pipe and exits.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let child = libc::fork();
+            if child == 0 {
+                let value = random_u64().unwrap_or(0).to_ne_bytes();
+                libc::write(fds[1], value.as_ptr().cast(), 8);
+                libc::_exit(0);
+            }
+            assert!(child > 0);
+            libc::close(fds[1]);
+            assert_eq!(libc::read(fds[0], bytes.as_mut_ptr().cast(), 8), 8);
+            libc::close(fds[0]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        u64::from_ne_bytes(bytes)
+    };
+    assert_ne!(value_in_child(), value_in_child());
+}
+
+#[test]
 fn store_id_is_checked() {
     let ns = test_namespace();
     let _a = SharedBackend::create_with(
