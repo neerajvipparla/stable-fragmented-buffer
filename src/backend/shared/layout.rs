@@ -1,0 +1,465 @@
+//! Shared-memory layout, version 4: the control file and the chunk header.
+//!
+//! Every field is an atomic, because any process may read it at any time.
+//! Groups of fields with different writers are 128 bytes apart: that is a cache
+//! line on Apple silicon, and an adjacent-line prefetch pair on x86.
+
+use super::shm::{Mapping, ShmError};
+use crate::types::now_ms;
+use std::mem::{offset_of, size_of};
+use std::ptr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub(super) const CTRL_MAGIC: u64 = 0x444D_5850_5F4F_5646; // "DMXP_OVF"
+pub(super) const CTRL_VERSION: u32 = 4;
+const CHUNK_MAGIC: u64 = 0x5346_425F_4348_4E34; // "SFB_CHN4"
+
+/// Number of independent write shards.
+pub(super) const N_SHARDS: usize = 8;
+/// Most chunks that can exist at once.
+pub(super) const DIR_SLOTS: usize = 16 * 1024;
+/// "No chunk" in a shard head. Never used as a chunk ID.
+pub(super) const NO_CHUNK: u32 = u32::MAX;
+
+// ── Control file ──────────────────────────────────────────────────────────
+
+// 0 = being created.
+pub(super) const CTRL_READY: u32 = 1;
+/// The store was deleted. Processes still attached must not add chunks to it.
+pub(super) const CTRL_CLOSED: u32 = 2;
+
+#[repr(C)]
+pub(super) struct Ctrl {
+    // Written once by the creator.
+    pub magic: AtomicU64,
+    pub version: AtomicU32,
+    pub chunk_size: AtomicU32,
+    /// `CTRL_*`. READY is stored last, after everything else in here.
+    pub state: AtomicU32,
+    /// 0 = no limit.
+    pub max_chunks: AtomicU32,
+    pub store_id: AtomicU64,
+    /// Random; tells this store from a later one with the same name.
+    pub instance: AtomicU64,
+    _pad0: [u64; 11],
+
+    // Written when chunks come and go.
+    /// Number of chunk IDs handed out so far.
+    pub next_seq: AtomicU64,
+    /// Directory slots at or above this index were never used.
+    pub slots_used: AtomicU32,
+    _pad1: u32,
+    /// Totals from chunks already freed, so statistics cover the store's whole life.
+    pub freed_entries: AtomicU64,
+    pub freed_bytes: AtomicU64,
+    _pad2: [u64; 12],
+
+    /// The chunk each shard writes to, or `NO_CHUNK`. Only a hint: writers check
+    /// the chunk itself, so a wrong value costs a retry and nothing else.
+    pub shard_heads: [AtomicU32; N_SHARDS],
+    _pad3: [u64; 28],
+
+    /// Every chunk that exists owns one slot (see [`Slot`]). A limit of N chunks
+    /// means only the first N slots may be used, so there is no separate count
+    /// that a crash could leave wrong.
+    pub slots: [AtomicU64; DIR_SLOTS],
+}
+
+const _: () = {
+    assert!(offset_of!(Ctrl, next_seq) == 128);
+    assert!(offset_of!(Ctrl, shard_heads) == 256);
+    assert!(offset_of!(Ctrl, slots) == 512);
+    assert!(size_of::<Ctrl>() == 512 + DIR_SLOTS * 8);
+};
+
+/// The mapped control file.
+pub(super) struct CtrlFile(Mapping);
+
+impl CtrlFile {
+    pub(super) const SIZE: usize = size_of::<Ctrl>();
+
+    /// `map` must be a control file of this version; `None` if it is too small.
+    pub(super) fn new(map: Mapping) -> Option<Self> {
+        (map.len() >= Self::SIZE).then_some(Self(map))
+    }
+}
+
+impl std::ops::Deref for CtrlFile {
+    type Target = Ctrl;
+    fn deref(&self) -> &Ctrl {
+        // SAFETY: `new` checked the size, mappings are page-aligned, and every field
+        // is an atomic (or padding), for which any bit pattern is valid.
+        unsafe { &*self.0.as_ptr().cast::<Ctrl>() }
+    }
+}
+
+/// One directory slot, packed into a word so each step of a chunk's life is one CAS:
+/// `Free → Allocating → Ready → Freeing → Free`.
+///
+/// Any process can finish another's work. `Freeing` can be completed at once,
+/// because every step of it can be repeated. `Allocating` is taken back after a
+/// timeout; if the allocator was merely slow, its own CAS to `Ready` fails and it
+/// discards the chunk, so a wrong guess is harmless.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Slot {
+    Free,
+    /// `since` is a 30-bit millisecond clock.
+    Allocating { id: u32, since: u32 },
+    Ready { id: u32 },
+    Freeing { id: u32 },
+}
+
+const TIME_MASK: u64 = (1 << 30) - 1;
+
+impl Slot {
+    pub(super) fn pack(self) -> u64 {
+        match self {
+            Slot::Free => 0,
+            Slot::Allocating { id, since } => 1 << 62 | u64::from(since) << 32 | u64::from(id),
+            Slot::Ready { id } => 2 << 62 | u64::from(id),
+            Slot::Freeing { id } => 3 << 62 | u64::from(id),
+        }
+    }
+
+    pub(super) fn unpack(word: u64) -> Self {
+        let id = word as u32;
+        match word >> 62 {
+            0 => Slot::Free,
+            1 => Slot::Allocating {
+                id,
+                since: (word >> 32 & TIME_MASK) as u32,
+            },
+            2 => Slot::Ready { id },
+            _ => Slot::Freeing { id },
+        }
+    }
+
+    pub(super) fn id(self) -> Option<u32> {
+        match self {
+            Slot::Free => None,
+            Slot::Allocating { id, .. } | Slot::Ready { id } | Slot::Freeing { id } => Some(id),
+        }
+    }
+
+    pub(super) fn clock(now_ms: u64) -> u32 {
+        (now_ms & TIME_MASK) as u32
+    }
+
+    /// Milliseconds from `since` to `now_ms`, or 0 if `since` is later: another process
+    /// may have read the clock just after us.
+    pub(super) fn elapsed(since: u32, now_ms: u64) -> u64 {
+        let ms = now_ms.wrapping_sub(u64::from(since)) & TIME_MASK;
+        // Half the range (6 days) or more means it wrapped below zero.
+        if ms > TIME_MASK / 2 {
+            0
+        } else {
+            ms
+        }
+    }
+}
+
+impl Ctrl {
+    pub(super) fn slot(&self, index: usize) -> Slot {
+        // Acquire: seeing Ready means seeing the initialised chunk behind it.
+        Slot::unpack(self.slots[index].load(Ordering::Acquire))
+    }
+
+    pub(super) fn swap_slot(&self, index: usize, from: Slot, to: Slot) -> bool {
+        // Release publishes whatever the transition promises (chunk ready, name removed).
+        self.slots[index]
+            .compare_exchange(
+                from.pack(),
+                to.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Slots in use, with their index.
+    pub(super) fn occupied(&self) -> impl Iterator<Item = (usize, Slot)> + '_ {
+        let n = (self.slots_used.load(Ordering::Acquire) as usize).min(DIR_SLOTS);
+        (0..n)
+            .map(|i| (i, self.slot(i)))
+            .filter(|(_, s)| *s != Slot::Free)
+    }
+
+    pub(super) fn is_head(&self, id: u32) -> bool {
+        self.shard_heads
+            .iter()
+            .any(|h| h.load(Ordering::Acquire) == id)
+    }
+}
+
+// ── Chunk ─────────────────────────────────────────────────────────────────
+
+const CHUNK_READY: u32 = 1;
+const CHUNK_FREED: u32 = 2;
+
+#[repr(C)]
+struct ChunkHeader {
+    // Read by everyone, written a handful of times in the chunk's life.
+    magic: AtomicU64,
+    /// `CHUNK_*`. READY is stored last during setup.
+    state: AtomicU32,
+    id: AtomicU32,
+    generation: AtomicU32,
+    _pad0: u32,
+    created_at: AtomicU64,
+    /// When the chunk was sealed (ms); 0 = not stamped yet.
+    sealed_at: AtomicU64,
+    /// When cleanup first saw it fully acknowledged (ms); 0 = not yet.
+    empty_since: AtomicU64,
+    _pad1: [u64; 10],
+
+    /// Written by producers: see [`Usage`].
+    usage: AtomicU64,
+    _pad2: [u64; 15],
+
+    /// Written by consumers.
+    acked: AtomicU32,
+    _pad3: [u32; 31],
+}
+
+pub(crate) const CHUNK_HEADER_SIZE: usize = size_of::<ChunkHeader>();
+
+const _: () = {
+    assert!(offset_of!(ChunkHeader, usage) == 128);
+    assert!(offset_of!(ChunkHeader, acked) == 256);
+    assert!(CHUNK_HEADER_SIZE == 384);
+};
+
+/// Bytes used (32 bits), entries (31) and the sealed flag (1), in one atomic.
+///
+/// Reserving space and counting the entry are therefore one step. An entry whose
+/// data is still being copied is already counted and can't have been acknowledged,
+/// so its chunk never looks fully read. Once sealed, the word never changes again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Usage(u64);
+
+const SEALED: u64 = 1 << 63;
+const MAX_ENTRIES: u32 = (1 << 31) - 1;
+
+impl Usage {
+    pub(super) fn used(self) -> u32 {
+        self.0 as u32
+    }
+    pub(super) fn entries(self) -> u32 {
+        (self.0 >> 32) as u32 & MAX_ENTRIES
+    }
+    pub(super) fn sealed(self) -> bool {
+        self.0 & SEALED != 0
+    }
+    /// The word after one more entry of `len` bytes, if it is allowed and fits.
+    fn plus(self, len: u32, capacity: u32) -> Option<Self> {
+        let used = self.used().checked_add(len)?;
+        if self.sealed() || used > capacity || self.entries() == MAX_ENTRIES {
+            return None;
+        }
+        Some(Self(
+            u64::from(self.entries() + 1) << 32 | u64::from(used),
+        ))
+    }
+}
+
+/// One mapped data chunk. The memory stays valid while this exists, even after
+/// another process frees the chunk, and is never reused for other data.
+pub(super) struct Chunk {
+    map: Mapping,
+    pub(super) id: u32,
+    pub(super) generation: u32,
+    capacity: u32,
+}
+
+impl Chunk {
+    /// Create chunk `id`, optionally faulting in its memory first. It isn't usable
+    /// until [`publish`](Self::publish).
+    pub(super) fn create(
+        name: &str,
+        size: usize,
+        id: u32,
+        generation: u32,
+        prefault: bool,
+    ) -> Result<Self, ShmError> {
+        let map = Mapping::create(name, size)?;
+        if prefault {
+            map.prefault_exclusive(); // may write zeros, so before the header
+        }
+        let chunk = Self {
+            map,
+            id,
+            generation,
+            capacity: (size - CHUNK_HEADER_SIZE) as u32,
+        };
+        let h = chunk.header();
+        // The object starts zeroed. Nobody reads these until READY is published.
+        h.id.store(id, Ordering::Relaxed);
+        h.generation.store(generation, Ordering::Relaxed);
+        h.created_at.store(now_ms(), Ordering::Relaxed);
+        h.magic.store(CHUNK_MAGIC, Ordering::Relaxed);
+        Ok(chunk)
+    }
+
+    /// Map chunk `id`. `Ok(None)` if the object isn't a ready chunk with that ID.
+    pub(super) fn open(name: &str, size: usize, id: u32) -> Result<Option<Self>, ShmError> {
+        let map = match Mapping::open(name, size) {
+            Ok(map) => map,
+            Err(ShmError::NotFound | ShmError::TooSmall) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut chunk = Self {
+            map,
+            id,
+            generation: 0,
+            capacity: (size - CHUNK_HEADER_SIZE) as u32,
+        };
+        let h = chunk.header();
+        // The Acquire load of READY makes the fields read after it valid.
+        if h.state.load(Ordering::Acquire) != CHUNK_READY
+            || h.magic.load(Ordering::Relaxed) != CHUNK_MAGIC
+            || h.id.load(Ordering::Relaxed) != id
+        {
+            return Ok(None);
+        }
+        chunk.generation = h.generation.load(Ordering::Relaxed);
+        Ok(Some(chunk))
+    }
+
+    fn header(&self) -> &ChunkHeader {
+        // SAFETY: both constructors map at least CHUNK_HEADER_SIZE bytes, mappings are
+        // page-aligned, and every field is an atomic or padding.
+        unsafe { &*self.map.as_ptr().cast::<ChunkHeader>() }
+    }
+
+    /// Mark the chunk ready. Release: whoever sees READY sees the header.
+    pub(super) fn publish(&self) {
+        self.header().state.store(CHUNK_READY, Ordering::Release);
+    }
+
+    pub(super) fn mark_freed(&self) {
+        self.header().state.store(CHUNK_FREED, Ordering::Release);
+    }
+
+    pub(super) fn is_freed(&self) -> bool {
+        self.header().state.load(Ordering::Acquire) != CHUNK_READY
+    }
+
+    pub(super) fn prefault_shared(&self) {
+        self.map.prefault_shared();
+    }
+
+    /// Reserve `len` bytes and count one entry. `None` if sealed or without room.
+    pub(super) fn reserve(&self, len: u32) -> Option<Usage> {
+        let word = &self.header().usage;
+        let mut current = Usage(word.load(Ordering::Relaxed));
+        loop {
+            let next = current.plus(len, self.capacity)?;
+            // Relaxed is enough: the reservation only hands out a byte range. The data
+            // is published by whatever channel carries the handle, and cleanup relies
+            // on this word's own modification order plus `acked`.
+            match word.compare_exchange_weak(
+                current.0,
+                next.0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => {
+                    current = Usage(actual);
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    /// Copy `data` into the range that `reserve(data.len())` returned `after` for.
+    /// Returns the offset.
+    pub(super) fn write(&self, after: Usage, data: &[u8]) -> u32 {
+        let offset = after.used() - data.len() as u32;
+        // SAFETY: `reserve` checked that the range ends within capacity, and gave it to
+        // this caller alone.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.map
+                    .as_ptr()
+                    .add(CHUNK_HEADER_SIZE + offset as usize),
+                data.len(),
+            );
+        }
+        offset
+    }
+
+    /// Copy out `len` bytes at `offset`, or `None` if out of bounds.
+    pub(super) fn read(&self, offset: u32, len: u32) -> Option<Vec<u8>> {
+        if offset.checked_add(len)? > self.capacity {
+            return None;
+        }
+        let len = len as usize;
+        let mut out = Vec::with_capacity(len);
+        // SAFETY: the source range is inside the mapping (checked above), and `out` has
+        // room for `len` bytes, all initialised by the copy before `set_len`. The bytes
+        // were written before the handle was handed over and never change.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.map
+                    .as_ptr()
+                    .add(CHUNK_HEADER_SIZE + offset as usize),
+                out.as_mut_ptr(),
+                len,
+            );
+            out.set_len(len);
+        }
+        Some(out)
+    }
+
+    pub(super) fn usage(&self) -> Usage {
+        Usage(self.header().usage.load(Ordering::Acquire))
+    }
+
+    pub(super) fn has_room(&self, len: u32) -> bool {
+        self.usage().plus(len, self.capacity).is_some()
+    }
+
+    /// Stop further writes for good, and return the now-final usage.
+    ///
+    /// Always safe, even while other shards still point here: the flag is in the
+    /// word they CAS to reserve space, so their next append fails and moves on.
+    pub(super) fn seal(&self, now: u64) -> Usage {
+        let h = self.header();
+        let before = h.usage.fetch_or(SEALED, Ordering::AcqRel);
+        self.sealed_at(now);
+        Usage(before | SEALED)
+    }
+
+    /// When a sealed chunk was sealed. Stamps it if the sealer died before doing so.
+    pub(super) fn sealed_at(&self, now: u64) -> u64 {
+        stamp(&self.header().sealed_at, now)
+    }
+
+    /// When the chunk was first seen fully acknowledged, stamping it if this is it.
+    pub(super) fn empty_since(&self, now: u64) -> u64 {
+        stamp(&self.header().empty_since, now)
+    }
+
+    pub(super) fn created_at(&self) -> u64 {
+        self.header().created_at.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn ack(&self) {
+        // Release: the reader's copy happens before anyone sees the chunk as fully read.
+        self.header().acked.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn acked(&self) -> u32 {
+        self.header().acked.load(Ordering::Acquire)
+    }
+}
+
+/// Set `cell` to `now` if it is still 0, and return its value.
+fn stamp(cell: &AtomicU64, now: u64) -> u64 {
+    match cell.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => now,
+        Err(existing) => existing,
+    }
+}

@@ -18,7 +18,10 @@ fn test_namespace() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("st{}", id)
+    let ns = format!("st{}", id);
+    // Left over if an earlier run was killed.
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    ns
 }
 
 // ── Basic CRUD ───────────────────────────────────────────────────────────
@@ -34,7 +37,7 @@ fn test_create_and_append() {
     assert_eq!(handle.page_id, 0);
     assert_eq!(handle.size, data.len() as u32);
 
-    let resolved = backend.resolve(&handle, 30_000).unwrap();
+    let resolved = backend.resolve(&handle, Some(30_000)).unwrap();
     assert_eq!(resolved, data);
 } // Drop auto-unlinks shm files
 
@@ -47,7 +50,7 @@ fn test_attach_and_resolve() {
     let handle = backend_a.append(data).unwrap();
 
     let backend_b = SharedBackend::attach(&ns, None).unwrap();
-    let resolved = backend_b.resolve(&handle, 30_000).unwrap();
+    let resolved = backend_b.resolve(&handle, Some(30_000)).unwrap();
     assert_eq!(resolved, data);
 
     drop(backend_b); // attacher drops first (no unlink)
@@ -78,8 +81,8 @@ fn test_chunk_overflow_to_next() {
     let h2 = backend.append(&data).unwrap();
     assert_eq!(h2.page_id, 1);
 
-    assert_eq!(backend.resolve(&h1, 30_000).unwrap(), data.as_slice());
-    assert_eq!(backend.resolve(&h2, 30_000).unwrap(), data.as_slice());
+    assert_eq!(backend.resolve(&h1, Some(30_000)).unwrap(), data.as_slice());
+    assert_eq!(backend.resolve(&h2, Some(30_000)).unwrap(), data.as_slice());
 }
 
 // ── Backpressure ─────────────────────────────────────────────────────────
@@ -132,7 +135,7 @@ fn test_cleanup_namespace() {
         backend.append(b"orphaned data").unwrap();
         // Manually unmap chunks without unlinking shm files
         // to simulate a crash where Drop doesn't run.
-        backend.chunks.write().clear();
+        backend.store.chunks.write().clear();
         // Now call cleanup_namespace while the ctrl file still exists
         SharedBackend::cleanup_namespace(&ns).unwrap();
     }
@@ -179,7 +182,7 @@ fn test_concurrent_append() {
     // Verify all entries resolve correctly
     for (handle, expected) in &all_results {
         let data = backend
-            .resolve(handle, 30_000)
+            .resolve(handle, Some(30_000))
             .expect("concurrent resolve failed");
         assert_eq!(data, expected.as_bytes(), "data corruption detected");
     }
@@ -219,7 +222,7 @@ fn test_concurrent_append_and_resolve() {
         join_handles.push(std::thread::spawn(move || {
             for (handle, expected) in seeds.iter() {
                 let data = b
-                    .resolve(handle, 30_000)
+                    .resolve(handle, Some(30_000))
                     .expect("reader resolve failed during concurrent writes");
                 assert_eq!(data, expected.as_bytes());
             }
@@ -284,7 +287,7 @@ fn test_concurrent_lifecycle() {
     }
 
     // Phase 3: cleanup (with 0ms decay for immediate recycling)
-    let recycled = backend.cleanup_chunks(30_000, 0);
+    let recycled = backend.cleanup_chunks(Some(30_000), 0);
 
     // Should have recycled some non-active chunks
     assert!(
@@ -326,7 +329,7 @@ fn test_multishard_writes_all_resolve() {
     // All handles must resolve — data must be readable from any chunk
     for handle in &all_handles {
         assert!(
-            backend.resolve(handle, 30_000).is_some(),
+            backend.resolve(handle, Some(30_000)).is_some(),
             "handle failed to resolve: {:?}",
             handle
         );
@@ -343,29 +346,679 @@ fn test_version_mismatch_rejected() {
     // Create a valid store — keep it alive so shm files are not unlinked on drop
     let backend = SharedBackend::create(&ns, 1024 * 1024, None).unwrap();
 
-    // Corrupt the version field (offset 8 in the control file) while creator is live
-    unsafe {
-        let ctrl_name = CString::new(format!("/{}_ctrl", ns)).unwrap();
-        let fd = libc::shm_open(ctrl_name.as_ptr(), libc::O_RDWR, 0o600);
-        assert!(fd >= 0, "shm_open failed to open control file");
-        let map_ptr = libc::mmap(
-            ptr::null_mut(),
-            128,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        );
-        assert_ne!(map_ptr, libc::MAP_FAILED, "mmap failed");
-        (map_ptr.add(8) as *mut u32).write(999); // write an unknown version
-        libc::munmap(map_ptr, 128);
-        libc::close(fd);
-    }
+    // Change the version while the creator is live
+    backend.store.ctrl.version.store(999, Ordering::SeqCst);
 
-    // attach must fail — version 999 is not the current CTRL_VERSION
     let result = SharedBackend::attach(&ns, None);
-    assert!(result.is_err(), "expected version mismatch error, got Ok");
+    assert!(matches!(result, Err(BlobError::IncompatibleVersion)));
 
-    drop(backend); // unlinks shm files (is_creator=true)
+    drop(backend); // unlinks shm files
     SharedBackend::cleanup_namespace(&ns).ok();
+}
+
+// ── Helpers for the crash and limit tests ────────────────────────────────
+
+const HEADER: usize = CHUNK_HEADER_SIZE;
+
+fn persistent(max_chunks: Option<u32>, store_id: u64) -> SharedOptions {
+    SharedOptions {
+        max_chunks,
+        store_id,
+        unlink_on_drop: false,
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Run `f` on another thread, and fail instead of hanging if it takes too long.
+fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("timed out or panicked")
+}
+
+fn chunk_exists(ns: &str, id: u32) -> bool {
+    Mapping::open(&chunk_name(ns, id), 1).is_ok()
+}
+
+fn mapped(backend: &SharedBackend) -> usize {
+    backend.store.chunks.read().len()
+}
+
+// ── 8.1: accounting, sealing, shard heads ────────────────────────────────
+
+#[test]
+fn chunk_is_not_freed_while_a_writer_is_copying() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 128, None).unwrap();
+    let done = b.append_on(0, &[1; 40]).unwrap();
+
+    // A second writer has reserved space and is still copying.
+    let chunk = b.store.chunk(done.page_id).unwrap().unwrap();
+    let unfinished = chunk.reserve(8).unwrap();
+
+    // Move on, so that the chunk is sealed, and read everything that was finished.
+    b.append_on(0, &[2; 100]).unwrap();
+    assert!(chunk.usage().sealed());
+    b.acknowledge(&done);
+    assert_eq!(b.cleanup_chunks(None, 0), 0, "freed under a writer");
+
+    // The writer finishes, and its entry is read like any other.
+    let offset = chunk.write(unfinished, &[3; 8]);
+    let late = OverflowHandle::new(chunk.id, offset, 8, chunk.generation);
+    assert_eq!(b.resolve(&late, None).unwrap(), [3; 8]);
+    b.acknowledge(&late);
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+}
+
+#[test]
+fn shard_pointing_at_an_unusable_chunk_moves_on() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 1024, None).unwrap();
+    let head = &b.store.ctrl.shard_heads[3];
+
+    // Missing: this ID was never allocated.
+    head.store(77, Ordering::SeqCst);
+    let h = b.append_on(3, b"missing").unwrap();
+    assert_eq!(b.resolve(&h, None).unwrap(), b"missing");
+    assert_ne!(h.page_id, 77);
+
+    // Sealed: there is room, but it must never be reopened.
+    let sealed = b.store.chunk(h.page_id).unwrap().unwrap();
+    sealed.seal(now_ms());
+    let h = b.append_on(3, b"sealed").unwrap();
+    assert_ne!(h.page_id, sealed.id);
+
+    // Not ready: the object exists, but its creator hasn't published it.
+    let _raw = Chunk::create(&chunk_name(&ns, 500), HEADER + 1024, 500, 1, false).unwrap();
+    head.store(500, Ordering::SeqCst);
+    let h = b.append_on(3, b"not ready").unwrap();
+    assert_ne!(h.page_id, 500);
+    shm::unlink(&chunk_name(&ns, 500));
+
+    // Freed, with the chunk still mapped here.
+    b.append_on(3, &[0; 1024]).unwrap(); // moves on
+    b.acknowledge(&h);
+    assert!(b.cleanup_chunks(None, 0) >= 1);
+    head.store(h.page_id, Ordering::SeqCst);
+    let again = b.append_on(3, b"freed").unwrap();
+    assert_eq!(b.resolve(&again, None).unwrap(), b"freed");
+}
+
+#[test]
+fn sealing_a_chunk_that_other_shards_use_moves_them_on() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 1000, None).unwrap();
+    let h0 = b.append_on(0, &[0; 100]).unwrap();
+    let h1 = b.append_on(1, &[1; 100]).unwrap();
+    assert_eq!(h0.page_id, h1.page_id, "shards start on the same chunk");
+
+    // Shard 0 leaves for a message that doesn't fit. Shard 1's next one would fit.
+    let big = b.append_on(0, &[2; 900]).unwrap();
+    assert_ne!(big.page_id, h0.page_id);
+    let h2 = b.append_on(1, &[3; 100]).unwrap();
+    assert_ne!(h2.page_id, h0.page_id, "wrote to a sealed chunk");
+
+    b.acknowledge(&h0);
+    assert_eq!(b.cleanup_chunks(None, 0), 0);
+    b.acknowledge(&h1);
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+    assert_eq!(b.resolve(&h2, None).unwrap(), [3; 100]);
+}
+
+#[test]
+fn chunk_left_open_by_a_dead_writer_is_sealed_and_freed() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 128, None).unwrap();
+    let h = b.append_on(0, &[1; 40]).unwrap();
+    // The writer moved its shard to a new chunk, and died before sealing the old one.
+    let next = b.store.allocate(false).unwrap();
+    b.store.ctrl.shard_heads[0].store(next.id, Ordering::SeqCst);
+
+    assert_eq!(b.cleanup_chunks(None, 0), 0, "still unread");
+    assert_eq!(b.stale_chunks(0).len(), 1);
+    b.acknowledge(&h);
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+}
+
+// ── 8.5: the limit counts chunks that exist now ──────────────────────────
+
+#[test]
+fn limit_allows_unbounded_data_over_time() {
+    let ns = test_namespace();
+    let producer = SharedBackend::create(&ns, HEADER + 1000, Some(2)).unwrap();
+    let consumer = SharedBackend::attach(&ns, None).unwrap();
+    for i in 0..500u32 {
+        let h = producer.append(&[i as u8; 400]).unwrap_or_else(|e| {
+            producer.debug_chunks();
+            panic!("append {i}: {e}")
+        });
+        assert_eq!(consumer.resolve(&h, None).unwrap(), [i as u8; 400]);
+        assert!(consumer.acknowledge(&h));
+        if i % 2 == 0 {
+            consumer.cleanup_chunks(None, 0);
+        }
+        assert!(producer.chunk_count() <= 2);
+        assert!(mapped(&producer) <= 4 && mapped(&consumer) <= 4);
+    }
+}
+
+#[test]
+fn appends_at_the_limit_reclaim_read_chunks_without_a_cleanup_thread() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(2)).unwrap();
+    for i in 0..100 {
+        let h = b.append(&[7; 600]).unwrap_or_else(|e| panic!("append {i}: {e}"));
+        b.acknowledge(&h);
+    }
+}
+
+#[test]
+fn limit_applies_to_processes_that_only_attached() {
+    let ns = test_namespace();
+    let _creator = SharedBackend::create(&ns, HEADER + 64, Some(2)).unwrap();
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    b.append(&[1; 60]).unwrap();
+    b.append(&[2; 60]).unwrap();
+    assert!(matches!(b.append(&[3; 60]), Err(BlobError::OutOfMemory)));
+
+    // Senders keep retrying. That must not use up chunk IDs.
+    let ids = b.store.ctrl.next_seq.load(Ordering::SeqCst);
+    for _ in 0..50 {
+        assert!(b.append(&[3; 60]).is_err());
+    }
+    assert_eq!(b.store.ctrl.next_seq.load(Ordering::SeqCst), ids);
+}
+
+#[test]
+fn own_limit_is_stricter_only_for_this_process() {
+    let ns = test_namespace();
+    let creator = SharedBackend::create(&ns, HEADER + 64, Some(3)).unwrap();
+    let strict = SharedBackend::attach(&ns, Some(1)).unwrap();
+    strict.append(&[1; 60]).unwrap();
+    assert!(strict.append(&[1; 60]).is_err());
+    creator.append(&[1; 60]).unwrap();
+    creator.append(&[1; 60]).unwrap();
+    assert!(creator.append(&[1; 60]).is_err());
+}
+
+#[test]
+fn slots_of_processes_that_died_midway_are_recovered() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, Some(3)).unwrap();
+    let long_ago = Slot::clock(now_ms() - 60_000);
+    let ctrl = &b.store.ctrl;
+    b.append(&[1; 60]).unwrap();
+
+    // One died while allocating chunk 100, another while freeing chunk 101.
+    for id in [100, 101] {
+        Chunk::create(&chunk_name(&ns, id), HEADER + 64, id, 1, false)
+            .unwrap()
+            .publish();
+    }
+    b.worker.stop(); // no prefetching while we edit the directory
+    b.store.ctrl.slots_used.store(3, Ordering::SeqCst);
+    for i in 1..3 {
+        if let Slot::Ready { id } = ctrl.slot(i) {
+            b.store.unlink_chunk(id);
+        }
+    }
+    let dead = Slot::Allocating {
+        id: 100,
+        since: long_ago,
+    };
+    ctrl.slots[1].store(dead.pack(), Ordering::SeqCst);
+    ctrl.slots[2].store(Slot::Freeing { id: 101 }.pack(), Ordering::SeqCst);
+    assert_eq!(b.chunk_count(), 3);
+
+    b.append(&[2; 60]).unwrap();
+    b.append(&[3; 60]).unwrap();
+    assert!(b.append(&[4; 60]).is_err());
+    assert!(!chunk_exists(&ns, 100) && !chunk_exists(&ns, 101));
+
+    // Had the allocator only been slow, it would now find that it lost its slot.
+    assert!(!ctrl.swap_slot(1, dead, Slot::Ready { id: 100 }));
+}
+
+#[test]
+fn a_running_allocation_is_left_alone() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 64, Some(2)).unwrap();
+    let busy = Slot::Allocating {
+        id: 9,
+        since: Slot::clock(now_ms()),
+    };
+    b.store.ctrl.slots_used.store(2, Ordering::SeqCst);
+    assert!(b.store.ctrl.swap_slot(1, Slot::Free, busy));
+    b.append(&[1; 60]).unwrap();
+    assert!(b.append(&[1; 60]).is_err());
+    b.cleanup_chunks(None, 0);
+    assert_eq!(b.store.ctrl.slot(1), busy);
+}
+
+/// At the limit, only idle shards' open chunks are left, and none has room.
+#[test]
+fn full_store_of_open_chunks_can_still_drain() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(2)).unwrap();
+    b.append_on(0, &[0; 600]).unwrap();
+    let second = b.store.allocate(false).unwrap();
+    b.store.ctrl.shard_heads[1].store(second.id, Ordering::SeqCst);
+    b.append_on(1, &[1; 500]).unwrap();
+
+    // Shard 2 can't get in, but a small message still can.
+    assert!(b.append_on(2, &[2; 700]).is_err());
+    b.append_on(2, &[2; 100]).unwrap();
+
+    // Nobody will ever acknowledge the first message. It can be found and freed.
+    let stale = b.stale_chunks(0);
+    assert_eq!(stale.len(), 1);
+    assert!(b.free_chunk(stale[0]));
+    b.append_on(2, &[2; 700]).unwrap();
+}
+
+#[test]
+fn fully_read_open_chunk_makes_room_for_a_larger_message() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(1)).unwrap();
+    let h = b.append_on(0, &[0; 600]).unwrap();
+    assert!(b.append_on(0, &[1; 700]).is_err());
+    b.acknowledge(&h);
+    let h = b.append_on(1, &[1; 700]).unwrap();
+    assert_eq!(b.resolve(&h, None).unwrap(), [1; 700]);
+}
+
+#[test]
+fn chunk_ids_wrap_around_with_a_new_generation() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    let old = b.append(&[1; 60]).unwrap();
+    assert_eq!((old.page_id, old.generation), (0, 1));
+
+    // Chunk 0 still exists, so the next ID to use after the last one is 1.
+    let last = b.store.id_modulus - 1;
+    b.store.ctrl.next_seq.store(last, Ordering::SeqCst);
+    let h1 = b.append(&[2; 60]).unwrap();
+    let h2 = b.append(&[3; 60]).unwrap();
+    assert_eq!(u64::from(h1.page_id), last);
+    assert_ne!(h2.page_id, 0);
+    assert_eq!(b.resolve(&old, None).unwrap(), [1; 60]);
+
+    // Once it is gone, ID 0 comes back, and the old handle doesn't match it.
+    b.acknowledge(&old);
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+    b.worker.stop();
+    b.store
+        .ctrl
+        .next_seq
+        .store(b.store.id_modulus, Ordering::SeqCst);
+    let new = b.store.allocate(false).unwrap();
+    assert_eq!((new.id, new.generation), (0, 2));
+    assert!(b.resolve(&old, None).is_none());
+    assert!(!b.acknowledge(&old));
+}
+
+#[test]
+fn id_range_fits_the_longest_object_name() {
+    assert_eq!(id_modulus("dmxp_ovf"), Some(u64::from(u32::MAX)));
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(id_modulus(&"n".repeat(19)), Some(100_000));
+        assert_eq!(id_modulus(&"n".repeat(20)), None);
+        let ns = "n".repeat(19);
+        SharedBackend::cleanup_namespace(&ns).unwrap();
+        let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+        b.store.ctrl.next_seq.store(99_999, Ordering::SeqCst);
+        b.append(&[1; 60]).unwrap();
+        assert_eq!(b.append(&[1; 60]).unwrap().page_id, 99_999);
+    }
+}
+
+// ── 8.6: creating and opening ────────────────────────────────────────────
+
+#[test]
+fn create_never_touches_an_existing_store() {
+    let ns = test_namespace();
+    let a = SharedBackend::create(&ns, 4096, None).unwrap();
+    let h = a.append(b"keep me").unwrap();
+
+    let again = SharedBackend::create(&ns, 8192, None);
+    assert!(matches!(again, Err(BlobError::AlreadyExists)));
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(b.resolve(&h, None).unwrap(), b"keep me");
+}
+
+#[test]
+fn half_made_store_cannot_be_opened() {
+    let ns = test_namespace();
+    let open = || SharedBackend::attach(&ns, None);
+    assert!(matches!(open(), Err(BlobError::NotFound)));
+
+    // Zeroed control file.
+    let raw = CtrlFile::new(Mapping::create(&ctrl_name(&ns), CtrlFile::SIZE).unwrap()).unwrap();
+    assert!(matches!(open(), Err(BlobError::NotReady)));
+    // Everything written except the final marker.
+    raw.magic.store(CTRL_MAGIC, Ordering::SeqCst);
+    raw.version.store(CTRL_VERSION, Ordering::SeqCst);
+    assert!(matches!(open(), Err(BlobError::NotReady)));
+    let create = SharedBackend::create(&ns, 4096, None);
+    assert!(matches!(create, Err(BlobError::AlreadyExists)));
+
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    SharedBackend::create(&ns, 4096, None).unwrap();
+}
+
+#[test]
+fn version_3_store_is_refused_untouched_and_can_be_deleted() {
+    let ns = test_namespace();
+    let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+    // SAFETY: 128 bytes are mapped, and all writes are aligned and in bounds.
+    unsafe {
+        ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+        ctrl.as_ptr().add(8).cast::<u32>().write(3);
+        ctrl.as_ptr().add(20).cast::<u32>().write(2); // chunk_count
+    }
+    for id in 0..2 {
+        Mapping::create(&chunk_name(&ns, id), 4096).unwrap();
+    }
+    let open = SharedBackend::attach(&ns, None);
+    assert!(matches!(open, Err(BlobError::IncompatibleVersion)));
+    assert!(chunk_exists(&ns, 0) && chunk_exists(&ns, 1));
+
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    assert!(!chunk_exists(&ns, 0) && !chunk_exists(&ns, 1));
+    SharedBackend::create(&ns, 4096, None).unwrap();
+}
+
+#[test]
+fn store_id_is_checked() {
+    let ns = test_namespace();
+    let _a = SharedBackend::create_with(
+        &ns,
+        4096,
+        0.8,
+        SharedOptions {
+            store_id: 42,
+            unlink_on_drop: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let open = |id| SharedBackend::open_with(&ns, 0.8, persistent(None, id));
+    assert_eq!(open(42).unwrap().store_id(), 42);
+    assert!(open(0).is_ok(), "0 skips the check");
+    assert!(matches!(open(43), Err(BlobError::StoreIdMismatch)));
+}
+
+#[test]
+fn store_outlives_its_creator_unless_asked_otherwise() {
+    let ns = test_namespace();
+    let a = SharedBackend::create_with(&ns, 4096, 0.8, persistent(None, 1)).unwrap();
+    let h = a.append(b"still here").unwrap();
+    drop(a);
+
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(b.resolve(&h, None).unwrap(), b"still here");
+    drop(b);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    assert!(!chunk_exists(&ns, h.page_id));
+
+    // With unlink_on_drop, a store that has since taken over the name is spared.
+    let old = SharedBackend::create(&ns, 4096, None).unwrap();
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    let new = SharedBackend::create(&ns, 4096, None).unwrap();
+    let h = new.append(b"mine").unwrap();
+    drop(old);
+    let c = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(c.resolve(&h, None).unwrap(), b"mine");
+}
+
+#[test]
+fn deleted_store_gets_no_new_chunks() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    let h = b.append(&[1; 40]).unwrap();
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    assert_eq!(b.resolve(&h, None).unwrap(), [1; 40]);
+    assert!(matches!(b.append(&[1; 60]), Err(BlobError::NotFound)));
+    assert!((0..5).all(|id| !chunk_exists(&ns, id)));
+}
+
+#[test]
+fn undersized_chunk_object_is_not_mapped() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, 1024 * 1024, None).unwrap();
+    let _small = Mapping::create(&chunk_name(&ns, 50), 4096).unwrap();
+    let handle = OverflowHandle::new(50, 900_000, 1000, 1);
+    assert!(b.resolve(&handle, None).is_none());
+    assert!(!b.acknowledge(&handle));
+    shm::unlink(&chunk_name(&ns, 50));
+}
+
+#[test]
+fn corrupt_handles_are_rejected() {
+    let b = SharedBackend::create(&test_namespace(), 4096, None).unwrap();
+    let good = b.append(b"x").unwrap();
+    for (offset, size) in [(0, u32::MAX), (u32::MAX, 1), (u32::MAX, u32::MAX), (4000, 1)] {
+        let bad = OverflowHandle {
+            offset,
+            size,
+            ..good
+        };
+        assert!(b.resolve(&bad, None).is_none());
+    }
+    let no_chunk = OverflowHandle {
+        page_id: NO_CHUNK,
+        ..good
+    };
+    assert!(b.resolve(&no_chunk, None).is_none());
+}
+
+// ── 8.2 / 8.4: expiry and prefetching ────────────────────────────────────
+
+#[test]
+fn without_a_ttl_unread_data_never_expires() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 64, None).unwrap();
+    let mut h = b.append_on(0, &[1; 60]).unwrap();
+    // Make both the handle and the chunk look decades old.
+    h.timestamp = 1;
+    let chunk = b.store.chunk(h.page_id).unwrap().unwrap();
+    chunk.sealed_at(1);
+    b.append_on(0, &[2; 60]).unwrap();
+
+    assert_eq!(b.cleanup_chunks(None, 0), 0);
+    assert_eq!(b.resolve(&h, None).unwrap(), [1; 60]);
+    assert!(b.resolve(&h, Some(30_000)).is_none());
+    assert_eq!(b.cleanup_chunks(Some(30_000), 0), 1);
+}
+
+#[test]
+fn prefetch_threshold_is_honoured_on_create_and_open() {
+    for open in [false, true] {
+        for (threshold, prefetches) in [(0.3, true), (1.0, false), (f32::NAN, false)] {
+            let ns = test_namespace();
+            let options = SharedOptions {
+                unlink_on_drop: true,
+                ..Default::default()
+            };
+            let creator_threshold = if open { 1.0 } else { threshold };
+            let creator =
+                SharedBackend::create_with(&ns, HEADER + 100, creator_threshold, options).unwrap();
+            let opened =
+                SharedBackend::open_with(&ns, threshold, SharedOptions::default()).unwrap();
+            let b = if open { &opened } else { &creator };
+
+            b.append(&[1; 20]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(b.chunk_count(), 1, "below the threshold");
+            b.append(&[1; 20]).unwrap();
+            if prefetches {
+                wait_until("prefetch", || b.chunk_count() == 2);
+            } else {
+                b.append(&[1; 60]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert_eq!(b.chunk_count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn append_does_not_wait_for_the_prefetch() {
+    let b = Arc::new(SharedBackend::create(&test_namespace(), HEADER + 100, None).unwrap());
+    b.append_on(0, &[1; 10]).unwrap();
+    // Prefetching needs this lock, so an append that prefetched itself would hang.
+    let guard = b.store.advance_lock.lock();
+    let b2 = Arc::clone(&b);
+    with_timeout(move || b2.append_on(0, &[1; 85]).unwrap());
+    assert_eq!(b.chunk_count(), 1);
+    drop(guard);
+    wait_until("prefetch", || b.chunk_count() == 2);
+}
+
+#[test]
+fn chunks_prefetched_by_a_dead_process_are_used_or_trimmed() {
+    let ns = test_namespace();
+    let dead = SharedBackend::create_with(&ns, HEADER + 100, 0.8, persistent(Some(4), 0)).unwrap();
+    for _ in 0..3 {
+        dead.store.allocate(true).unwrap();
+    }
+    drop(dead); // doesn't clean up, just like a crash
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(b.chunk_count(), 4);
+    let h = b.append(&[1; 100]).unwrap();
+    b.append(&[1; 100]).unwrap();
+    assert_eq!(h.page_id, 0);
+    assert_eq!(b.chunk_count(), 4, "allocated despite having spares");
+
+    std::thread::sleep(std::time::Duration::from_millis(SPARE_MIN_AGE_MS + 50));
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+    assert_eq!(b.chunk_count(), 3, "two in use and one spare");
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+}
+
+// ── 8.3: stale chunks ────────────────────────────────────────────────────
+
+#[test]
+fn stale_chunk_can_be_freed_once_and_disappears_everywhere() {
+    let ns = test_namespace();
+    let a = SharedBackend::create(&ns, HEADER + 100, None).unwrap();
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    let lost = a.append_on(0, &[1; 70]).unwrap();
+    assert!(b.resolve(&lost, None).is_some());
+    let chunk = ChunkRef {
+        id: lost.page_id,
+        generation: lost.generation,
+    };
+    assert!(a.stale_chunks(0).is_empty());
+    assert!(!a.free_chunk(chunk), "still open");
+
+    a.append_on(0, &[2; 70]).unwrap();
+    assert!(a.stale_chunks(60_000).is_empty(), "too young");
+    assert_eq!(b.stale_chunks(0), [chunk]);
+    let wrong = ChunkRef {
+        generation: chunk.generation + 1,
+        ..chunk
+    };
+    assert!(!b.free_chunk(wrong));
+
+    // A read in progress in the other process still gets the right bytes.
+    let reading = b.store.chunk(chunk.id).unwrap().unwrap();
+    assert!(a.free_chunk(chunk));
+    assert!(!a.free_chunk(chunk) && !b.free_chunk(chunk));
+    assert_eq!(reading.read(lost.offset, lost.size).unwrap(), [1; 70]);
+    drop(reading);
+
+    assert!(b.resolve(&lost, None).is_none());
+    assert!(!b.acknowledge(&lost));
+    b.cleanup_chunks(None, 0);
+    assert!(!b.store.chunks.read().contains_key(&chunk.id), "still mapped");
+}
+
+#[test]
+fn stats_cover_every_user_and_freed_chunks() {
+    let ns = test_namespace();
+    let a = SharedBackend::create(&ns, HEADER + 100, Some(9)).unwrap();
+    let b = SharedBackend::attach(&ns, None).unwrap();
+    let h = a.append_on(0, &[1; 70]).unwrap();
+    b.append_on(0, &[1; 50]).unwrap();
+    a.acknowledge(&h);
+
+    let stats = b.stats();
+    assert_eq!(stats, a.stats());
+    assert_eq!((stats.live_chunks, stats.sealed_chunks), (2, 1));
+    assert_eq!((stats.entries, stats.unacked_entries), (2, 1));
+    assert_eq!((stats.used_bytes, stats.capacity_bytes), (120, 200));
+    assert_eq!(stats.max_chunks, Some(9));
+
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+    let stats = a.stats();
+    assert_eq!((stats.live_chunks, stats.entries), (1, 1));
+    assert_eq!((stats.total_entries, stats.total_bytes), (2, 120));
+}
+
+// ── Stress ───────────────────────────────────────────────────────────────
+
+/// Producers and consumers with separate mappings, plus constant cleanup, in a store
+/// far smaller than the data that passes through. Every message must arrive intact.
+#[test]
+fn stress_with_limit_loses_nothing() {
+    with_timeout(|| {
+        const PRODUCERS: u32 = 4;
+        const MESSAGES: u32 = 3000;
+        let ns = test_namespace();
+        let owner = Arc::new(SharedBackend::create(&ns, HEADER + 4000, Some(3)).unwrap());
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(OverflowHandle, u32)>(64);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut threads = Vec::new();
+
+        for p in 0..PRODUCERS {
+            let b = SharedBackend::attach(&ns, None).unwrap();
+            let tx = tx.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..MESSAGES {
+                    let n = p * MESSAGES + i;
+                    let data = vec![n as u8; 1 + (n as usize * 37) % 1500];
+                    let handle = loop {
+                        match b.append(&data) {
+                            Ok(h) => break h,
+                            Err(BlobError::OutOfMemory) => std::thread::yield_now(),
+                            Err(e) => panic!("{e}"),
+                        }
+                    };
+                    tx.send((handle, n)).unwrap();
+                }
+            }));
+        }
+        drop(tx);
+        let mut consumers = Vec::new();
+        for _ in 0..3 {
+            let b = SharedBackend::attach(&ns, None).unwrap();
+            let rx = Arc::clone(&rx);
+            consumers.push(std::thread::spawn(move || {
+                let mut received = 0;
+                loop {
+                    let next = rx.lock().recv();
+                    let Ok((h, n)) = next else { return received };
+                    let data = b.resolve(&h, None).expect("message lost");
+                    assert_eq!(data.len(), 1 + (n as usize * 37) % 1500);
+                    assert!(data.iter().all(|&x| x == n as u8), "message corrupted");
+                    assert!(b.acknowledge(&h));
+                    received += 1;
+                    if n % 16 == 0 {
+                        b.cleanup_chunks(None, 0);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let received: u32 = consumers.into_iter().map(|c| c.join().unwrap()).sum();
+        assert_eq!(received, PRODUCERS * MESSAGES);
+        let stats = owner.stats();
+        assert_eq!(stats.total_entries, u64::from(received));
+        assert_eq!(stats.unacked_entries, 0);
+        assert!(stats.live_chunks <= 3);
+    });
 }

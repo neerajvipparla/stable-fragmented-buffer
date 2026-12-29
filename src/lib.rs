@@ -42,7 +42,10 @@ pub mod types;
 pub use backend::shared::SharedBackend;
 pub use lifecycle::{BlobStoreLifecycleExt, LifecycleManager};
 pub use page::{BlobStats, PinnedBlobStore};
-pub use types::{BackendMode, BlobError, BlobHandle, Config, OverflowHandle};
+pub use types::{
+    BackendMode, BlobError, BlobHandle, ChunkRef, Config, OverflowHandle, SharedOptions,
+    SharedStats,
+};
 
 #[cfg(test)]
 mod tests {

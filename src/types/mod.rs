@@ -8,12 +8,16 @@
 //!   shared-memory backend. ABI-stable for cross-process use; can be
 //!   serialized to bytes and embedded in ring-buffer slot payloads.
 //! - [`Config`] — Tunable parameters (page size, TTL, decay timeout, etc.).
+//! - [`SharedOptions`], [`SharedStats`], [`ChunkRef`] — Options, statistics and chunk
+//!   references for shared-memory stores.
 //! - [`BlobError`] / [`Result`] — Error types for all operations.
 //! - [`BackendMode`] — Enum selecting heap vs shared storage.
 //! - [`now_ms()`] — Safe monotonic-ish timestamp helper used throughout.
 
 mod overflow_handle;
+mod shared;
 mod types;
 
 pub use overflow_handle::*;
+pub use shared::*;
 pub use types::*;

@@ -30,8 +30,8 @@ impl EntryMetadata {
     }
 
     /// Check if this entry has expired
-    pub fn is_expired(&self, ttl_ms: u64) -> bool {
-        now_ms().saturating_sub(self.timestamp) > ttl_ms
+    pub fn is_expired(&self, ttl_ms: Option<u64>) -> bool {
+        ttl_ms.is_some_and(|ttl| now_ms().saturating_sub(self.timestamp) > ttl)
     }
 
     /// Mark this entry as acknowledged
@@ -40,7 +40,7 @@ impl EntryMetadata {
     }
 
     /// Check if acknowledged or expired
-    pub fn should_cleanup(&self, ttl_ms: u64) -> bool {
+    pub fn should_cleanup(&self, ttl_ms: Option<u64>) -> bool {
         self.acknowledged.load(Ordering::Acquire) || self.is_expired(ttl_ms)
     }
 }
@@ -234,7 +234,7 @@ impl Page {
     /// Check if all entries are acknowledged or expired.
     ///
     /// Time: O(e) where e = number of entries in the page.
-    pub fn is_empty(&self, ttl_ms: u64) -> bool {
+    pub fn is_empty(&self, ttl_ms: Option<u64>) -> bool {
         let entries = self.entries.read();
 
         if entries.is_empty() {
@@ -245,7 +245,7 @@ impl Page {
     }
 
     /// Mark the page as empty and record timestamp
-    pub fn mark_empty_if_needed(&self, ttl_ms: u64) {
+    pub fn mark_empty_if_needed(&self, ttl_ms: Option<u64>) {
         if self.is_empty(ttl_ms) {
             // Only set timestamp if it hasn't been set yet
             let current = self.empty_since.load(Ordering::Acquire);
@@ -263,7 +263,7 @@ impl Page {
     }
 
     /// Check if this page should be freed (empty for longer than decay timeout)
-    pub fn should_decay(&self, decay_timeout_ms: u64, ttl_ms: u64) -> bool {
+    pub fn should_decay(&self, decay_timeout_ms: u64, ttl_ms: Option<u64>) -> bool {
         if !self.is_empty(ttl_ms) {
             return false;
         }
