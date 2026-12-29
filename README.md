@@ -64,8 +64,9 @@ itself outlives its processes until deleted:
 - `open_shared` returns `NotReady` while the creator is running, or if it died. Make
   sure no creator is running (use your own lock), then clean up and create again.
 - `IncompatibleVersion`: another layout version. It is left untouched.
-- `SharedBackend::cleanup_namespace(ns)` deletes a store of any version, even in use.
-  Run it before upgrading from version 3.
+- `SharedBackend::cleanup_namespace(ns)` deletes a store of this or an older version,
+  even in use, and refuses a newer one with `IncompatibleVersion`. Run it before upgrading
+  from version 3.
 
 ## Names and limits
 

@@ -928,7 +928,8 @@ impl SharedBackend {
         }
     }
 
-    /// Delete a store, whatever its version or state, even while it is in use.
+    /// Delete a store of this or an older version, whatever its state, even while it is in
+    /// use. Fails with `IncompatibleVersion`, changing nothing, if its version is newer.
     ///
     /// Processes that have it open keep the chunks they have mapped, but can't add
     /// new ones. Does nothing if there is no such store.
@@ -951,6 +952,11 @@ impl SharedBackend {
         };
         if let Some(map) = map {
             match read_magic_and_version(&map) {
+                // We don't know where a newer layout lists its chunks, and without the
+                // control file nobody could find them.
+                (CTRL_MAGIC, version) if version > CTRL_VERSION => {
+                    return Err(BlobError::IncompatibleVersion);
+                }
                 (CTRL_MAGIC, CTRL_VERSION) => {
                     if map.len() < CtrlFile::SIZE {
                         unlink_preliminary_v4(&map, namespace);

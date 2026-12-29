@@ -1009,6 +1009,39 @@ fn newer_store_is_incompatible_whatever_its_state() {
 }
 
 #[test]
+fn cleanup_refuses_a_newer_store() {
+    let ns = test_namespace();
+    let b = SharedBackend::create_with(&ns, 4096, 0.8, persistent(None, 0)).unwrap();
+    let handle = b.append(&[7; 100]).unwrap();
+    let chunk = b.chunk_object_name(handle.page_id);
+    let state = b.store.ctrl.state.load(Ordering::SeqCst);
+    for version in [CTRL_VERSION + 1, u32::MAX] {
+        b.store.ctrl.version.store(version, Ordering::SeqCst);
+        let result = SharedBackend::cleanup_namespace(&ns);
+        assert!(matches!(result, Err(BlobError::IncompatibleVersion)), "{version}: {result:?}");
+        assert!(exists(&ctrl_name(&ns)) && exists(&chunk));
+        assert_eq!(b.store.ctrl.state.load(Ordering::SeqCst), state);
+        assert_eq!(b.resolve(&handle, None).unwrap(), [7; 100]);
+    }
+    b.store.ctrl.version.store(CTRL_VERSION, Ordering::SeqCst);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    assert!(!exists(&ctrl_name(&ns)) && !exists(&chunk));
+
+    // It may also have a smaller control file than ours.
+    let small = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+    // SAFETY: aligned fields of a fresh 128-byte mapping.
+    unsafe {
+        small.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+        small.as_ptr().add(8).cast::<u32>().write(CTRL_VERSION + 1);
+    }
+    let result = SharedBackend::cleanup_namespace(&ns);
+    let kept = exists(&ctrl_name(&ns));
+    shm::unlink(&ctrl_name(&ns));
+    NamespaceLock::acquire(&ns).unwrap().remove();
+    assert!(matches!(result, Err(BlobError::IncompatibleVersion)) && kept);
+}
+
+#[test]
 fn store_id_is_checked() {
     let ns = test_namespace();
     let _a = SharedBackend::create_with(
@@ -1465,6 +1498,7 @@ fn a_signal_does_not_end_the_wait_for_the_lock() {
     }
     drop(held);
     waiter.join().unwrap().unwrap();
+    NamespaceLock::acquire(&ns).unwrap().remove();
 }
 
 /// Fork a child that only sleeps. It is killed when the value is dropped.
