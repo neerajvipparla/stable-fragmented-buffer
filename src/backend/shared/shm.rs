@@ -87,7 +87,7 @@ impl Mapping {
     pub(super) fn create_locked(
         name: &str,
         len: usize,
-        lock: Option<NamespaceLock>,
+        lock: Option<NamespaceLock<'_>>,
     ) -> Result<Self, ShmError> {
         let fd = Self::create_fd(name)?;
         // From here on deletion can find and unlink the name. Continue on

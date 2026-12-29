@@ -35,7 +35,7 @@ use layout::{
     MAX_GENERATION, NO_CHUNK, N_SHARDS,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
-use lock::NamespaceLock;
+use lock::{LockFile, NamespaceLock};
 use shm::{Mapping, ShmError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -144,6 +144,7 @@ fn validate_chunk_size(chunk_size: usize) -> Result<()> {
 struct Store {
     ctrl: CtrlFile,
     namespace: String,
+    lock_file: LockFile,
     chunk_size: usize,
     id_modulus: u64,
     /// This process's own limit, if stricter than the store's.
@@ -441,8 +442,8 @@ impl Store {
         self.ctrl.swap_slot(index, Slot::Free, claim).then_some(claim)
     }
 
-    fn lock_for_creation(&self) -> Result<NamespaceLock> {
-        let lock = NamespaceLock::acquire(&self.namespace)?;
+    fn lock_for_creation(&self) -> Result<NamespaceLock<'_>> {
+        let lock = self.lock_file.lock()?;
         if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
             return Err(BlobError::NotFound);
         }
@@ -475,7 +476,7 @@ impl Store {
     /// Free a sealed chunk. False if someone else already did.
     fn retire(&self, index: usize, chunk: &Chunk) -> bool {
         let (id, generation) = (chunk.id, chunk.generation);
-        let Ok(lock) = NamespaceLock::acquire_briefly(&self.namespace) else { return false };
+        let Ok(lock) = self.lock_file.lock_briefly() else { return false };
         if !self.ctrl.begin_retirement(&lock, index, chunk) {
             return false;
         }
@@ -520,7 +521,7 @@ impl Store {
     /// Cancel an unfinished allocation, recover a free, or remove a missing
     /// object. Always revalidate the exact observation after acquiring the lock.
     fn discard(&self, index: usize, observed: Slot) -> bool {
-        let Ok(lock) = NamespaceLock::acquire_briefly(&self.namespace) else { return false };
+        let Ok(lock) = self.lock_file.lock_briefly() else { return false };
         self.ctrl.settle_totals(&lock);
         let (id, generation) = match observed {
             Slot::Free => return false,
@@ -617,7 +618,7 @@ impl Store {
         if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
             return;
         }
-        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return };
+        let Ok(lock) = self.lock_file.lock() else { return };
         if self.is_current() {
             unlink_all_chunks(&self.ctrl);
             shm::unlink(&ctrl_name(&self.namespace));
@@ -886,6 +887,7 @@ impl SharedBackend {
         let store = Store {
             ctrl,
             namespace: namespace.to_string(),
+            lock_file: LockFile::new(namespace),
             chunk_size,
             id_modulus,
             own_limit: options.max_chunks,

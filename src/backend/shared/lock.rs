@@ -11,11 +11,13 @@
 //! DMXP has handlers of the same kind. They can't deadlock with these: neither library
 //! calls the other, or waits for anything but the kernel, while it holds its own table.
 
+use parking_lot::{Mutex, MutexGuard};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -29,63 +31,112 @@ const BRIEF_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Fence name creation against namespace deletion. Linux peers sharing /dev/shm must see
 /// the same lock, too.
-pub(super) struct NamespaceLock {
-    _file: LockFd,
-    path: CString,
+pub(super) struct NamespaceLock<'a>(Held<'a>);
+
+enum Held<'a> {
+    Once(LockFd),
+    /// The mutex keeps out our own threads: `flock` doesn't, as they share a descriptor.
+    Kept(MutexGuard<'a, Option<LockFd>>),
 }
 
-impl NamespaceLock {
+impl NamespaceLock<'static> {
     /// Wait for the lock. `TimedOut` if its holder seems to be frozen.
     pub(super) fn acquire(namespace: &str) -> io::Result<Self> {
         Self::acquire_within(namespace, TIMEOUT)
     }
 
-    /// Like `acquire`, but give up soon.
-    pub(super) fn acquire_briefly(namespace: &str) -> io::Result<Self> {
-        Self::acquire_within(namespace, BRIEF_TIMEOUT)
-    }
-
     fn acquire_within(namespace: &str, timeout: Duration) -> io::Result<Self> {
-        let dir = lock_dir()?;
-        // FNV-1a keeps even the longest namespace within NAME_MAX. Hash
-        // collisions only serialize unrelated stores.
-        let key = namespace.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        });
-        let path = dir.join(format!(".sfb-{key:016x}.lock"));
-        let path = CString::new(path.as_os_str().as_bytes())?;
-
-        let mut file = open_in(&dir, &path)?;
         let deadline = Instant::now() + timeout;
-        let mut pause = Duration::from_micros(20);
-        loop {
-            if file.try_lock()? {
-                if file.has_name()? {
-                    return Ok(Self { _file: file, path });
-                }
-                // Cleanup removed the name while we waited. Reopen instead of
-                // using a different lock from the next creator.
-                file = open_in(&dir, &path)?;
-                continue;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("waited {timeout:?} for the lock of store {namespace:?}"),
-                ));
-            }
-            // `flock` can't wait with a limit, so poll.
-            std::thread::sleep(pause.min(left));
-            pause = (pause * 2).min(Duration::from_millis(1));
+        let mut file = LockFd::open(lock_path(namespace)?)?;
+        file.lock_current(deadline)?;
+        Ok(Self(Held::Once(file)))
+    }
+}
+
+impl NamespaceLock<'_> {
+    fn file(&self) -> Option<&LockFd> {
+        match &self.0 {
+            Held::Once(file) => Some(file),
+            Held::Kept(file) => file.as_ref(),
         }
     }
 
     /// Only after removing the control name, as the last protected operation.
     pub(super) fn remove(self) {
-        // SAFETY: `path` is a valid C string. The lock is released afterwards, on drop.
-        unsafe { libc::unlink(self.path.as_ptr()) };
+        if let Some(file) = self.file() {
+            // SAFETY: `path` is a valid C string. The lock is released afterwards, on drop.
+            unsafe { libc::unlink(file.path.as_ptr()) };
+        }
     }
+}
+
+impl Drop for NamespaceLock<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file() {
+            file.unlock();
+        }
+    }
+}
+
+/// A store's lock file. It stays open after the first use: opening it costs 10-20 us on
+/// macOS, which every new chunk would pay.
+pub(super) struct LockFile {
+    namespace: String,
+    kept: Mutex<Option<LockFd>>,
+    /// See [`FORKS`]. A forked child can't use `kept`: the mutex may have been locked.
+    forks: u32,
+}
+
+impl LockFile {
+    pub(super) fn new(namespace: &str) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+            kept: Mutex::new(None),
+            forks: FORKS.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Wait for the lock. `TimedOut` if its holder seems to be frozen.
+    pub(super) fn lock(&self) -> io::Result<NamespaceLock<'_>> {
+        self.lock_within(TIMEOUT)
+    }
+
+    /// Like `lock`, but give up soon.
+    pub(super) fn lock_briefly(&self) -> io::Result<NamespaceLock<'_>> {
+        self.lock_within(BRIEF_TIMEOUT)
+    }
+
+    fn lock_within(&self, timeout: Duration) -> io::Result<NamespaceLock<'_>> {
+        if self.forks != FORKS.load(Ordering::Relaxed) {
+            return NamespaceLock::acquire_within(&self.namespace, timeout);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut kept = self.kept.try_lock_until(deadline).ok_or_else(timed_out)?;
+        match &mut *kept {
+            Some(file) => file.lock_current(deadline)?,
+            None => {
+                // Not kept unless it was locked, so there is never an unlocked guard.
+                let mut file = LockFd::open(lock_path(&self.namespace)?)?;
+                file.lock_current(deadline)?;
+                *kept = Some(file);
+            }
+        }
+        Ok(NamespaceLock(Held::Kept(kept)))
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the holder of a shared store's lock seems frozen")
+}
+
+fn lock_path(namespace: &str) -> io::Result<CString> {
+    // FNV-1a keeps even the longest namespace within NAME_MAX. Hash
+    // collisions only serialize unrelated stores.
+    let key = namespace.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    let path = lock_dir()?.join(format!(".sfb-{key:016x}.lock"));
+    Ok(CString::new(path.into_os_string().into_encoded_bytes())?)
 }
 
 /// It must be the same for every process that can open the store, so it doesn't depend
@@ -128,35 +179,10 @@ fn home_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
-#[test]
-fn the_lock_directory_does_not_depend_on_the_environment() {
-    let before = home_dir().unwrap();
-    let home = std::env::var_os("HOME");
-    std::env::set_var("HOME", "/nonexistent");
-    let during = home_dir().unwrap();
-    match home {
-        Some(home) => std::env::set_var("HOME", home),
-        None => std::env::remove_var("HOME"),
-    }
-    assert_eq!(before, during);
-    assert!(lock_dir().unwrap().starts_with(before));
-}
-
-/// Open a lock file, creating the directory if this is the first one.
-fn open_in(dir: &Path, path: &CString) -> io::Result<LockFd> {
-    match LockFd::open(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
-            LockFd::open(path)
-        }
-        result => result,
-    }
-}
-
 // ── Descriptors that a forked child closes ────────────────────────────────
 
-/// Most locks that the threads of one process can hold or wait for at once.
+/// Most lock files that one process can have open: one per store, plus one per thread
+/// that is creating or deleting a store.
 const MAX_FDS: usize = 512;
 
 static FDS: [AtomicI32; MAX_FDS] = [const { AtomicI32::new(-1) }; MAX_FDS];
@@ -224,19 +250,33 @@ fn install_fork_handlers() -> io::Result<()> {
 
 struct LockFd {
     fd: RawFd,
+    path: CString,
+    /// Device and inode, to notice when `path` names another file.
+    id: (libc::dev_t, libc::ino_t),
     cell: usize,
     forks: u32,
 }
 
 impl LockFd {
-    fn open(path: &CString) -> io::Result<Self> {
+    fn open(path: CString) -> io::Result<Self> {
         install_fork_handlers()?;
+        match Self::open_once(&path) {
+            // The first lock ever, so there is no directory yet.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(lock_dir()?)?;
+                Self::open_once(&path)
+            }
+            result => result,
+        }
+    }
+
+    fn open_once(path: &CString) -> io::Result<Self> {
         let flags = libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let _table = FdTable::lock();
+        let table = FdTable::lock();
         let cell = FDS
             .iter()
             .position(|cell| cell.load(Ordering::Relaxed) < 0)
-            .ok_or_else(|| io::Error::other("too many threads are using shared store locks"))?;
+            .ok_or_else(|| io::Error::other("too many shared stores are open in this process"))?;
         let fd = loop {
             // SAFETY: `path` is a valid C string and the mode matches `O_CREAT`.
             let fd = unsafe { libc::open(path.as_ptr(), flags, 0o600 as libc::c_int) };
@@ -249,11 +289,46 @@ impl LockFd {
             }
         };
         FDS[cell].store(fd, Ordering::Relaxed);
-        Ok(Self {
-            fd,
-            cell,
-            forks: FORKS.load(Ordering::Relaxed),
-        })
+        let forks = FORKS.load(Ordering::Relaxed);
+        drop(table);
+        // From here on, dropping it closes `fd`.
+        let mut file = Self { fd, path: path.clone(), id: (0, 0), cell, forks };
+        // SAFETY: `fd` is open and `stat` is a valid out-pointer.
+        file.id = file_id(|stat| unsafe { libc::fstat(fd, stat) })?;
+        Ok(file)
+    }
+
+    /// Wait until `deadline` for an exclusive lock on the file that `path` names. If that
+    /// changed, because a cleanup removed the file, reopen it instead of using a different
+    /// lock from the next creator.
+    fn lock_current(&mut self, deadline: Instant) -> io::Result<()> {
+        let mut pause = Duration::from_micros(20);
+        loop {
+            if self.try_lock()? {
+                // SAFETY: `path` is a valid C string and `stat` is a valid out-pointer.
+                match file_id(|stat| unsafe { libc::lstat(self.path.as_ptr(), stat) }) {
+                    Ok(id) if id == self.id => return Ok(()),
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                        self.unlock();
+                        return Err(err);
+                    }
+                    _ => {}
+                }
+                // Release first: this may be the kept descriptor, and opening can fail.
+                self.unlock();
+                *self = Self::open(self.path.clone())?;
+                if Instant::now() < deadline {
+                    continue;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(timed_out());
+            }
+            // `flock` can't wait with a limit, so poll.
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(1));
+        }
     }
 
     fn try_lock(&self) -> io::Result<bool> {
@@ -270,23 +345,25 @@ impl LockFd {
         }
     }
 
-    /// Whether the file still has a name, so that others can find this lock.
-    fn has_name(&self) -> io::Result<bool> {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `fd` is open and `stat` is a valid out-pointer.
-        if unsafe { libc::fstat(self.fd, stat.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
+    /// Whether we are in a child forked since. The fork handler closed `fd` there, and the
+    /// number may belong to another file by now.
+    fn is_inherited(&self) -> bool {
+        self.forks != FORKS.load(Ordering::Relaxed)
+    }
+
+    fn unlock(&self) {
+        if !self.is_inherited() {
+            // SAFETY: `fd` is open.
+            unsafe { libc::flock(self.fd, libc::LOCK_UN) };
         }
-        // SAFETY: fstat succeeded, so it filled `stat`.
-        Ok(unsafe { stat.assume_init() }.st_nlink != 0)
     }
 }
 
 impl Drop for LockFd {
     fn drop(&mut self) {
         let _table = FdTable::lock();
-        if self.forks != FORKS.load(Ordering::Relaxed) {
-            return; // We are in a child, and the fork handler closed it.
+        if self.is_inherited() {
+            return;
         }
         FDS[self.cell].store(-1, Ordering::Relaxed);
         // SAFETY: we own `fd`. Unlock explicitly: a child that is about to `exec` can have
@@ -295,5 +372,58 @@ impl Drop for LockFd {
             libc::flock(self.fd, libc::LOCK_UN);
             libc::close(self.fd);
         }
+    }
+}
+
+/// Device and inode, from a function that calls some form of `stat`.
+fn file_id(
+    stat: impl FnOnce(*mut libc::stat) -> libc::c_int,
+) -> io::Result<(libc::dev_t, libc::ino_t)> {
+    let mut out = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if stat(out.as_mut_ptr()) != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it filled `out`.
+    let stat = unsafe { out.assume_init() };
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lock_file_stays_open_until_it_is_replaced() {
+        let ns = format!("lk{}", std::process::id());
+        let ours = LockFile::new(&ns);
+        drop(ours.lock().unwrap());
+        let kept_id = || ours.kept.lock().as_ref().map(|file| file.id);
+        let first = kept_id();
+        assert!(first.is_some());
+
+        // Someone cleans up, and the next creator makes and locks a new file.
+        NamespaceLock::acquire(&ns).unwrap().remove();
+        let theirs = NamespaceLock::acquire(&ns).unwrap();
+        assert!(ours.lock_briefly().is_err(), "locked a file that nobody else uses");
+        drop(theirs);
+        let lock = ours.lock().unwrap();
+        assert!(LockFile::new(&ns).lock_briefly().is_err());
+        lock.remove();
+        assert_ne!(kept_id(), first);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_lock_directory_does_not_depend_on_the_environment() {
+        let before = home_dir().unwrap();
+        let home = std::env::var_os("HOME");
+        std::env::set_var("HOME", "/nonexistent");
+        let during = home_dir().unwrap();
+        match home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        assert_eq!(before, during);
+        assert!(lock_dir().unwrap().starts_with(before));
     }
 }

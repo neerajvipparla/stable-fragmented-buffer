@@ -1394,7 +1394,7 @@ fn a_forked_child_does_not_keep_the_lock() {
     let _child = SleepingChild::fork();
     // The child's exit from the lock must not release ours.
     std::thread::sleep(std::time::Duration::from_millis(50));
-    assert!(NamespaceLock::acquire_briefly(&ns).is_err());
+    assert!(LockFile::new(&ns).lock_briefly().is_err());
     drop(lock);
     let b = with_timeout(move || {
         for _ in 0..4 {
@@ -1411,39 +1411,76 @@ fn killing_the_holder_frees_the_lock_despite_its_child() {
     let ns = test_namespace();
     // Everything that is set up once, before forking.
     drop(NamespaceLock::acquire(&ns).unwrap());
-    let mut pipe = [0; 2];
-    // SAFETY: `pipe` has room for two descriptors.
-    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
-    // SAFETY: the child takes the lock, forks, reports the grandchild and dies. It uses
-    // no lock of this process, and the C library keeps malloc usable after a fork.
-    let holder = unsafe { libc::fork() };
-    assert!(holder >= 0);
-    if holder == 0 {
-        let lock = NamespaceLock::acquire(&ns);
-        // SAFETY: as above.
-        unsafe {
-            let sleeper = if lock.is_ok() { libc::fork() } else { -1 };
-            if sleeper == 0 {
-                libc::sleep(30);
-                libc::_exit(0);
+    // The child is forked while the lock is held, or while its file is only kept open.
+    for held_at_fork in [true, false] {
+        let mut pipe = [0; 2];
+        // SAFETY: `pipe` has room for two descriptors.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: the child takes the lock, forks, reports the grandchild and dies. It uses
+        // no lock of this process, and the C library keeps malloc usable after a fork.
+        let holder = unsafe { libc::fork() };
+        assert!(holder >= 0);
+        if holder == 0 {
+            let file = LockFile::new(&ns);
+            let mut lock = file.lock().ok();
+            if !held_at_fork {
+                lock = None;
             }
-            libc::write(pipe[1], (&sleeper as *const libc::pid_t).cast(), 4);
-            libc::kill(libc::getpid(), libc::SIGKILL);
+            // SAFETY: as above.
+            unsafe {
+                let mut sleeper = libc::fork();
+                if sleeper == 0 {
+                    libc::sleep(30);
+                    libc::_exit(0);
+                }
+                if lock.is_none() {
+                    lock = file.lock().ok();
+                }
+                if lock.is_none() {
+                    libc::kill(sleeper, libc::SIGKILL);
+                    sleeper = -1;
+                }
+                libc::write(pipe[1], (&sleeper as *const libc::pid_t).cast(), 4);
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
         }
+        let mut sleeper: libc::pid_t = 0;
+        // SAFETY: valid buffer; `holder` is our child.
+        unsafe {
+            assert_eq!(libc::read(pipe[0], (&mut sleeper as *mut libc::pid_t).cast(), 4), 4);
+            libc::waitpid(holder, std::ptr::null_mut(), 0);
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert!(sleeper > 0, "the holder couldn't take the lock or fork");
+        let result = NamespaceLock::acquire(&ns).map(NamespaceLock::remove);
+        // SAFETY: the grandchild still sleeps, so the ID is its own.
+        unsafe { libc::kill(sleeper, libc::SIGKILL) };
+        assert!(result.is_ok(), "held_at_fork: {held_at_fork}");
     }
-    let mut sleeper: libc::pid_t = 0;
-    // SAFETY: valid buffer; `holder` is our child.
-    unsafe {
-        assert_eq!(libc::read(pipe[0], (&mut sleeper as *mut libc::pid_t).cast(), 4), 4);
-        libc::waitpid(holder, std::ptr::null_mut(), 0);
-        libc::close(pipe[0]);
-        libc::close(pipe[1]);
+}
+
+#[test]
+fn an_inherited_store_takes_its_own_lock() {
+    let ns = test_namespace();
+    let file = LockFile::new(&ns);
+    // The mutex is locked at the fork, and in the child nobody would ever unlock it.
+    let held = file.lock().unwrap();
+    // SAFETY: as in `killing_the_holder_frees_the_lock_despite_its_child`.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        let code = i32::from(file.lock().is_err());
+        // SAFETY: no preconditions.
+        unsafe { libc::_exit(code) };
     }
-    assert!(sleeper > 0, "the holder couldn't take the lock or fork");
-    let result = NamespaceLock::acquire(&ns).map(NamespaceLock::remove);
-    // SAFETY: the grandchild still sleeps, so the ID is its own.
-    unsafe { libc::kill(sleeper, libc::SIGKILL) };
-    result.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    drop(held);
+    let mut status = 0;
+    // SAFETY: `child` is our child.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    file.lock().unwrap().remove();
 }
 
 #[test]

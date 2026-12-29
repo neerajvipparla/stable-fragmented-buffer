@@ -330,7 +330,7 @@ impl Chunk {
         id: u32,
         generation: u32,
         prefault: bool,
-        lock: Option<NamespaceLock>,
+        lock: Option<NamespaceLock<'_>>,
     ) -> Result<Self, ShmError> {
         let map = Mapping::create_locked(name, size, lock)?;
         if prefault {
