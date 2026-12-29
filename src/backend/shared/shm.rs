@@ -92,7 +92,12 @@ impl NamespaceLock {
                 .custom_flags(libc::O_NOFOLLOW)
                 .mode(0o600)
                 .open(&path)?;
-            file.lock()?;
+            // `File::lock` doesn't retry when a signal handler interrupts the wait.
+            while let Err(err) = file.lock() {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
             // Cleanup may have removed the name while we waited. Reopen
             // instead of using a different lock from the next creator.
             if file.metadata()?.nlink() != 0 {

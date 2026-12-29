@@ -1323,3 +1323,35 @@ fn stress_with_limit_loses_nothing() {
         assert!(stats.live_chunks <= 3);
     });
 }
+
+// ── Namespace lock ───────────────────────────────────────────────────────
+
+#[test]
+fn a_signal_does_not_end_the_wait_for_the_lock() {
+    extern "C" fn ignore(_: libc::c_int) {}
+    let ns = test_namespace();
+    let held = NamespaceLock::acquire(&ns).unwrap();
+    // SAFETY: an all-zero sigaction is valid: no flags (so no SA_RESTART) and an empty
+    // mask. The handler does nothing.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+        assert_eq!(libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()), 0);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = ns.clone();
+    let waiter = std::thread::spawn(move || {
+        // SAFETY: no preconditions.
+        tx.send(unsafe { libc::pthread_self() } as usize).unwrap();
+        NamespaceLock::acquire(&name).map(drop)
+    });
+    let thread = rx.recv().unwrap() as libc::pthread_t;
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        // SAFETY: the thread can't finish while we hold the lock, and isn't joined yet.
+        // If it wrongly gave up, its ID stays valid until the join.
+        unsafe { libc::pthread_kill(thread, libc::SIGUSR2) };
+    }
+    drop(held);
+    waiter.join().unwrap().unwrap();
+}
