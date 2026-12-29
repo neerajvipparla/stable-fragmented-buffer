@@ -210,7 +210,10 @@ struct ChunkHeader {
     sealed_at: AtomicU64,
     /// When cleanup first saw it fully acknowledged (ms); 0 = not yet.
     empty_since: AtomicU64,
-    _pad1: [u64; 10],
+    /// The usage word when [`Chunk::idle_ms`] last saw it change, and that time.
+    idle_usage: AtomicU64,
+    idle_since: AtomicU64,
+    _pad1: [u64; 8],
 
     /// Written by producers: see [`Usage`].
     usage: AtomicU64,
@@ -440,6 +443,20 @@ impl Chunk {
     /// When the chunk was first seen fully acknowledged, stamping it if this is it.
     pub(super) fn empty_since(&self, now: u64) -> u64 {
         stamp(&self.header().empty_since, now)
+    }
+
+    /// How long the chunk has gone without a write, as far as calls to this function
+    /// could tell: the first call after a write returns 0.
+    pub(super) fn idle_ms(&self, now: u64) -> u64 {
+        let h = self.header();
+        let usage = self.usage().0;
+        // Racing callers can only make each other see too short a time.
+        if h.idle_usage.load(Ordering::Acquire) != usage {
+            h.idle_since.store(now, Ordering::Relaxed);
+            h.idle_usage.store(usage, Ordering::Release);
+            return 0;
+        }
+        now.saturating_sub(h.idle_since.load(Ordering::Relaxed))
     }
 
     pub(super) fn created_at(&self) -> u64 {

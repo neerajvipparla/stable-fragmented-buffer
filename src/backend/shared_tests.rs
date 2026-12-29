@@ -618,6 +618,24 @@ fn full_store_of_open_chunks_can_still_drain() {
     b.append_on(2, &[2; 700]).unwrap();
 }
 
+/// An idle shard's open chunk holds an entry whose reader died. It must not take up
+/// part of the limit forever, even while the other chunks do drain.
+#[test]
+fn idle_open_chunk_with_a_lost_entry_is_sealed_at_the_limit() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(2)).unwrap();
+    b.append_on(0, &[0; 100]).unwrap();
+    wait_until("shard 1 to get both chunks", || {
+        let sent = [1, 2].map(|n| b.append_on(1, &[n; 1000]));
+        sent.iter().flatten().for_each(|h| {
+            b.acknowledge(h);
+        });
+        b.stale_chunks(0).into_iter().for_each(|c| {
+            b.free_chunk(c);
+        });
+        sent.iter().all(|s| s.is_ok())
+    });
+}
+
 #[test]
 fn fully_read_open_chunk_makes_room_for_a_larger_message() {
     let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(1)).unwrap();

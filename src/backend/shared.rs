@@ -53,6 +53,9 @@ const ALLOC_TIMEOUT_MS: u64 = 5_000;
 /// An unused spare chunk is kept at least this long before cleanup trims it.
 const SPARE_MIN_AGE_MS: u64 = 1_000;
 
+/// At the limit, a chunk that nobody has written to for this long can be sealed early.
+const IDLE_MS: u64 = 1_000;
+
 /// Fewest decimal digits a chunk ID must have available in an object name.
 const MIN_ID_DIGITS: usize = 5;
 
@@ -295,25 +298,33 @@ impl Store {
         freed
     }
 
-    /// Only sealed chunks can be freed. If the store is full and none is sealed, seal
-    /// the fullest one that can't take `len` bytes, or it might stay full forever.
+    /// Only sealed chunks can be freed, but a chunk stays open while its shard is idle.
+    /// If one also holds an entry that nobody will ever acknowledge, it would take up
+    /// part of the limit forever. So when the store is full, seal open chunks without
+    /// room for `len` bytes that nobody writes to; or if nothing at all is sealed,
+    /// the fullest one right away.
     fn ensure_something_drains(&self, len: u32) {
+        let now = now_ms();
+        let mut any_sealed = false;
         let mut fullest: Option<Arc<Chunk>> = None;
         for (_, chunk) in self.ready_chunks() {
             let usage = chunk.usage();
             if usage.sealed() {
-                return;
-            }
-            if !chunk.has_room(len)
-                && fullest
+                any_sealed = true;
+            } else if !chunk.has_room(len) {
+                if chunk.idle_ms(now) >= IDLE_MS {
+                    chunk.seal(now);
+                    any_sealed = true;
+                } else if fullest
                     .as_ref()
                     .is_none_or(|f| f.usage().used() < usage.used())
-            {
-                fullest = Some(chunk);
+                {
+                    fullest = Some(chunk);
+                }
             }
         }
-        if let Some(chunk) = fullest {
-            chunk.seal(now_ms());
+        if let (false, Some(chunk)) = (any_sealed, fullest) {
+            chunk.seal(now);
         }
     }
 
