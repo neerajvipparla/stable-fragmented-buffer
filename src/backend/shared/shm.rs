@@ -156,10 +156,13 @@ impl Mapping {
         let fd = Fd(fd);
         // From here on deletion can find and unlink the name. Continue on
         // the descriptor without serializing the expensive reservation.
+        let directory_owned = lock.is_some();
         drop(lock);
         let result = Self::size_and_map(&fd, len);
-        if result.is_err() {
-            unlink(name); // ours: O_EXCL succeeded
+        // A timed-out allocator may have lost its name by now. Only its
+        // directory owner can unlink it after checking the generation.
+        if result.is_err() && !directory_owned {
+            unlink(name);
         }
         result
     }

@@ -108,42 +108,40 @@ impl std::ops::Deref for CtrlFile {
 pub(super) enum Slot {
     Free,
     Allocating { id: u32, generation: u32 },
-    Ready { id: u32 },
-    Freeing { id: u32 },
+    Ready { id: u32, generation: u32 },
+    Freeing { id: u32, generation: u32 },
 }
 
 pub(super) const MAX_GENERATION: u64 = (1 << 30) - 1;
 
 impl Slot {
     pub(super) fn pack(self) -> u64 {
-        match self {
-            Slot::Free => 0,
-            Slot::Allocating { id, generation } => 1 << 62 | u64::from(generation) << 32 | u64::from(id),
-            Slot::Ready { id } => 2 << 62 | u64::from(id),
-            Slot::Freeing { id } => 3 << 62 | u64::from(id),
-        }
+        let (state, id, generation) = match self {
+            Slot::Free => return 0,
+            Slot::Allocating { id, generation } => (1, id, generation),
+            Slot::Ready { id, generation } => (2, id, generation),
+            Slot::Freeing { id, generation } => (3, id, generation),
+        };
+        state << 62 | u64::from(generation) << 32 | u64::from(id)
     }
 
     pub(super) fn unpack(word: u64) -> Self {
         let id = word as u32;
+        let generation = (word >> 32 & MAX_GENERATION) as u32;
         match word >> 62 {
             0 => Slot::Free,
-            1 => Slot::Allocating {
-                id,
-                generation: (word >> 32 & MAX_GENERATION) as u32,
-            },
-            2 => Slot::Ready { id },
-            _ => Slot::Freeing { id },
+            1 => Slot::Allocating { id, generation },
+            2 => Slot::Ready { id, generation },
+            _ => Slot::Freeing { id, generation },
         }
     }
 
     pub(super) fn id(self) -> Option<u32> {
         match self {
             Slot::Free => None,
-            Slot::Allocating { id, .. } | Slot::Ready { id } | Slot::Freeing { id } => Some(id),
+            Slot::Allocating { id, .. } | Slot::Ready { id, .. } | Slot::Freeing { id, .. } => Some(id),
         }
     }
-
 }
 
 impl Ctrl {

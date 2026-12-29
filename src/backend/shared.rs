@@ -212,7 +212,10 @@ impl Store {
     /// Ready chunks, with their slot index.
     fn ready_chunks(&self) -> impl Iterator<Item = (usize, Arc<Chunk>)> + '_ {
         self.ctrl.occupied().filter_map(|(i, slot)| match slot {
-            Slot::Ready { id } => Some((i, self.chunk(id).ok()??)),
+            Slot::Ready { id, generation } => {
+                let chunk = self.chunk(id).ok()??;
+                (chunk.generation == generation).then_some((i, chunk))
+            }
             _ => None,
         })
     }
@@ -368,25 +371,25 @@ impl Store {
             let created = Chunk::create(&name, self.chunk_size, id, generation, prefault, Some(lock));
             let chunk = match created {
                 Ok(chunk) => Arc::new(chunk),
-                Err(e) => {
+                Err(ShmError::Exists) => {
                     self.ctrl.swap_slot(index, claim, Slot::Free);
-                    match e {
-                        ShmError::Exists => continue,
-                        e => return Err(e.into()),
-                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.discard(index, claim);
+                    return Err(e.into());
                 }
             };
             chunk.publish();
-            if self.ctrl.swap_slot(index, claim, Slot::Ready { id }) {
+            if self.ctrl.swap_slot(index, claim, Slot::Ready { id, generation }) {
                 if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
                     return Err(BlobError::NotFound);
                 }
                 self.chunks.write().insert(id, Arc::clone(&chunk));
                 return Ok(chunk);
             }
-            // We took so long that another process assumed we had died.
+            // Recovery owns unlink. This name may already have been reused.
             chunk.mark_freed();
-            shm::unlink(&name);
         }
         Err(BlobError::OutOfMemory)
     }
@@ -443,11 +446,12 @@ impl Store {
 
     /// Free a sealed chunk. False if someone else already did.
     fn retire(&self, index: usize, chunk: &Chunk) -> bool {
-        let id = chunk.id;
+        let (id, generation) = (chunk.id, chunk.generation);
+        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
         // Winning this CAS is what makes us the one that frees it.
         if !self
             .ctrl
-            .swap_slot(index, Slot::Ready { id }, Slot::Freeing { id })
+            .swap_slot(index, Slot::Ready { id, generation }, Slot::Freeing { id, generation })
         {
             return false;
         }
@@ -458,22 +462,52 @@ impl Store {
         self.ctrl
             .freed_bytes
             .fetch_add(u64::from(usage.used()), Ordering::Relaxed);
-        self.finish_free(index, id);
-        true
+        self.finish_free(&lock, index, id, generation)
     }
 
     /// Complete a `Freeing` slot. Every step can be repeated, so it doesn't matter
     /// whether the process that started it is dead or just slower than us.
-    fn finish_free(&self, index: usize, id: u32) {
+    fn finish_free(
+        &self,
+        _lock: &NamespaceLock,
+        index: usize,
+        id: u32,
+        generation: u32,
+    ) -> bool {
+        // Keep the lock from this check through unlink. A paused helper must
+        // never operate on a new allocation with the same name.
+        if self.ctrl.slot(index) != (Slot::Freeing { id, generation }) {
+            return false;
+        }
         // Mark before unlinking: afterwards, only existing mappings can see the mark.
-        if let Ok(Some(chunk)) = self.chunk(id) {
-            chunk.mark_freed();
+        match self.chunk(id) {
+            Ok(Some(chunk)) if chunk.generation == generation => chunk.mark_freed(),
+            Ok(None) => {}
+            _ => return false,
         }
         self.unlink_chunk(id);
         self.ctrl
-            .swap_slot(index, Slot::Freeing { id }, Slot::Free);
+            .swap_slot(index, Slot::Freeing { id, generation }, Slot::Free);
         let mapped = self.chunks.write().remove(&id);
-        drop(mapped); // unmap outside the lock
+        drop(mapped); // unmap outside the cache lock
+        true
+    }
+
+    /// Cancel an unfinished allocation, recover a free, or remove a missing
+    /// object. Always revalidate the exact observation after acquiring the lock.
+    fn discard(&self, index: usize, observed: Slot) -> bool {
+        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
+        let (id, generation) = match observed {
+            Slot::Free => return false,
+            Slot::Freeing { id, generation } => (id, generation),
+            Slot::Ready { id, generation } | Slot::Allocating { id, generation } => {
+                if !self.ctrl.swap_slot(index, observed, Slot::Freeing { id, generation }) {
+                    return false;
+                }
+                (id, generation)
+            }
+        };
+        self.finish_free(&lock, index, id, generation)
     }
 
     /// Finish what dead processes left half done in the directory. Returns whether a
@@ -483,20 +517,12 @@ impl Store {
         let mut settled = false;
         for (index, slot) in self.ctrl.occupied() {
             match slot {
-                Slot::Freeing { id } => {
-                    self.finish_free(index, id);
-                    settled = true;
-                }
-                Slot::Allocating { id, .. }
+                Slot::Freeing { .. } => settled |= self.discard(index, slot),
+                Slot::Allocating { .. }
                     if now.saturating_sub(self.ctrl.allocation_ms[index].load(Ordering::Relaxed))
                         > timeout =>
                 {
-                    // The allocator must have finished creating the name.
-                    let Ok(_lock) = NamespaceLock::acquire(&self.namespace) else { continue };
-                    if self.ctrl.swap_slot(index, slot, Slot::Freeing { id }) {
-                        self.finish_free(index, id);
-                        settled = true;
-                    }
+                    settled |= self.discard(index, slot);
                 }
                 _ => {}
             }
@@ -512,14 +538,13 @@ impl Store {
         let mut freed = 0;
         let mut have_spare = false;
         for (index, slot) in self.ctrl.occupied() {
-            let Slot::Ready { id } = slot else { continue };
+            let Slot::Ready { id, generation } = slot else { continue };
             let chunk = match self.chunk(id) {
-                Ok(Some(chunk)) => chunk,
+                Ok(Some(chunk)) if chunk.generation == generation => chunk,
+                Ok(Some(_)) => continue,
                 Ok(None) => {
                     // Its object is gone (deleted by hand?), so the data is lost already.
-                    if self.ctrl.swap_slot(index, slot, Slot::Freeing { id }) {
-                        self.finish_free(index, id);
-                    }
+                    self.discard(index, slot);
                     continue;
                 }
                 Err(_) => continue, // couldn't look; try again next time
@@ -1147,10 +1172,10 @@ fn unlink_preliminary_v4(map: &Mapping, namespace: &str) {
 fn unlink_all_chunks(ctrl: &Ctrl) {
     ctrl.state.store(CTRL_CLOSED, Ordering::Release);
     for (index, slot) in ctrl.occupied() {
-        if let Slot::Allocating { id, .. } = slot {
+        if let Slot::Allocating { id, generation } = slot {
             // Cancel publication before unlinking. If the CAS lost, the
             // allocator already published and we still own deletion.
-            ctrl.swap_slot(index, slot, Slot::Freeing { id });
+            ctrl.swap_slot(index, slot, Slot::Freeing { id, generation });
         }
         if let Some(id) = slot.id() {
             shm::unlink(&ctrl.chunk_name(id));

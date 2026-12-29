@@ -604,7 +604,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     b.worker.stop(); // no prefetching while we edit the directory
     b.store.ctrl.slots_used.store(3, Ordering::SeqCst);
     for i in 1..3 {
-        if let Slot::Ready { id } = ctrl.slot(i) {
+        if let Slot::Ready { id, .. } = ctrl.slot(i) {
             b.store.unlink_chunk(id);
         }
     }
@@ -614,7 +614,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     };
     ctrl.allocation_ms[1].store(long_ago, Ordering::SeqCst);
     ctrl.slots[1].store(dead.pack(), Ordering::SeqCst);
-    ctrl.slots[2].store(Slot::Freeing { id: 101 }.pack(), Ordering::SeqCst);
+    ctrl.slots[2].store(Slot::Freeing { id: 101, generation: 1 }.pack(), Ordering::SeqCst);
     assert_eq!(b.chunk_count(), 3);
 
     b.append(&[2; 60]).unwrap();
@@ -623,7 +623,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     assert!(!exists(&b.chunk_object_name(100)) && !exists(&b.chunk_object_name(101)));
 
     // Had the allocator only been slow, it would now find that it lost its slot.
-    assert!(!ctrl.swap_slot(1, dead, Slot::Ready { id: 100 }));
+    assert!(!ctrl.swap_slot(1, dead, Slot::Ready { id: 100, generation: 1 }));
 }
 
 #[test]
@@ -725,6 +725,25 @@ fn fully_read_open_chunk_makes_room_for_a_larger_message() {
     b.acknowledge(&h);
     let h = b.append_on(1, &[1; 700]).unwrap();
     assert_eq!(b.resolve(&h, None).unwrap(), [1; 700]);
+}
+
+#[test]
+fn stale_retirement_and_recovery_cannot_touch_a_reused_slot() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, Some(1)).unwrap();
+    let old = b.store.chunk(0).unwrap().unwrap();
+    old.seal();
+    let stale = Slot::Freeing { id: old.id, generation: old.generation };
+    assert!(b.store.retire(0, &old));
+    b.store.ctrl.next_seq.store(b.store.id_modulus, Ordering::SeqCst);
+    let h = b.append(b"replacement").unwrap();
+    assert_eq!((h.page_id, h.generation), (0, 2));
+
+    assert!(!b.store.retire(0, &old));
+    assert!(!b.store.discard(0, stale));
+    assert_eq!(b.stats().sealed_chunks, 0);
+    let reader = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(reader.resolve(&h, None).unwrap(), b"replacement");
 }
 
 #[test]
@@ -931,7 +950,7 @@ fn deletion_cancels_pending_creation_and_publication() {
     SharedBackend::cleanup_namespace(&ns).unwrap();
     let _new = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
     pending.publish();
-    assert!(!ctrl.swap_slot(slot, claim, Slot::Ready { id: 1 }));
+    assert!(!ctrl.swap_slot(slot, claim, Slot::Ready { id: 1, generation: 1 }));
     assert!(!exists(&name));
     assert!(matches!(b.store.lock_for_creation(), Err(BlobError::NotFound)));
 }
