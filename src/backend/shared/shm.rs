@@ -3,12 +3,10 @@
 //! Everything here is about one named object at a time. Names are passed
 //! without the leading `/`.
 
+use super::lock::NamespaceLock;
 use crate::types::BlobError;
 use std::ffi::CString;
-use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
@@ -55,61 +53,6 @@ fn last_error() -> ShmError {
 fn c_name(name: &str) -> Result<CString, ShmError> {
     CString::new(format!("/{name}"))
         .map_err(|_| ShmError::Os(io::Error::from(io::ErrorKind::InvalidInput)))
-}
-
-/// Fence name creation against namespace deletion, including across SIGKILL.
-/// POSIX shm descriptors are not ordinary files on macOS, so use a separate
-/// flock file. Linux peers sharing /dev/shm must see the same lock, too.
-pub(super) struct NamespaceLock {
-    _file: File,
-    path: PathBuf,
-}
-
-impl NamespaceLock {
-    pub(super) fn acquire(namespace: &str) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        let dir = PathBuf::from("/dev/shm");
-        #[cfg(not(target_os = "linux"))]
-        let dir = {
-            let dir = std::env::home_dir()
-                .ok_or_else(|| io::Error::other("no home directory for shared store locks"))?
-                .join("Library/Application Support/stable-fragmented-buffer");
-            std::fs::create_dir_all(&dir)?;
-            dir
-        };
-        // FNV-1a keeps even the longest namespace within NAME_MAX. Hash
-        // collisions only serialize unrelated stores.
-        let key = namespace.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        });
-        let path = dir.join(format!(".sfb-{key:016x}.lock"));
-        loop {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o600)
-                .open(&path)?;
-            // `File::lock` doesn't retry when a signal handler interrupts the wait.
-            while let Err(err) = file.lock() {
-                if err.kind() != io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
-            }
-            // Cleanup may have removed the name while we waited. Reopen
-            // instead of using a different lock from the next creator.
-            if file.metadata()?.nlink() != 0 {
-                return Ok(Self { _file: file, path });
-            }
-        }
-    }
-
-    /// Only after removing the control name, as the last protected operation.
-    pub(super) fn remove(self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Closes the descriptor on every return path. A mapping doesn't need it.

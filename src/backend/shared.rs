@@ -22,6 +22,7 @@
 //! life of the store.
 
 mod layout;
+mod lock;
 mod shm;
 
 pub(crate) use layout::CHUNK_HEADER_SIZE;
@@ -34,7 +35,8 @@ use layout::{
     MAX_GENERATION, NO_CHUNK, N_SHARDS,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
-use shm::{Mapping, NamespaceLock, ShmError};
+use lock::NamespaceLock;
+use shm::{Mapping, ShmError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -473,7 +475,7 @@ impl Store {
     /// Free a sealed chunk. False if someone else already did.
     fn retire(&self, index: usize, chunk: &Chunk) -> bool {
         let (id, generation) = (chunk.id, chunk.generation);
-        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
+        let Ok(lock) = NamespaceLock::acquire_briefly(&self.namespace) else { return false };
         if !self.ctrl.begin_retirement(&lock, index, chunk) {
             return false;
         }
@@ -518,7 +520,7 @@ impl Store {
     /// Cancel an unfinished allocation, recover a free, or remove a missing
     /// object. Always revalidate the exact observation after acquiring the lock.
     fn discard(&self, index: usize, observed: Slot) -> bool {
-        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return false };
+        let Ok(lock) = NamespaceLock::acquire_briefly(&self.namespace) else { return false };
         self.ctrl.settle_totals(&lock);
         let (id, generation) = match observed {
             Slot::Free => return false,

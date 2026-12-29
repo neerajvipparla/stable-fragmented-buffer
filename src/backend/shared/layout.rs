@@ -4,7 +4,8 @@
 //! Groups of fields with different writers are 128 bytes apart: that is a cache
 //! line on Apple silicon, and an adjacent-line prefetch pair on x86.
 
-use super::shm::{Mapping, NamespaceLock, ShmError};
+use super::lock::NamespaceLock;
+use super::shm::{Mapping, ShmError};
 use crate::types::now_ms;
 use std::mem::{offset_of, size_of};
 use std::ptr;

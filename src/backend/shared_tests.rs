@@ -1355,3 +1355,115 @@ fn a_signal_does_not_end_the_wait_for_the_lock() {
     drop(held);
     waiter.join().unwrap().unwrap();
 }
+
+/// Fork a child that only sleeps. It is killed when the value is dropped.
+struct SleepingChild(libc::pid_t);
+
+impl SleepingChild {
+    fn fork() -> Self {
+        // SAFETY: the child makes only async-signal-safe calls.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: no preconditions.
+            unsafe {
+                libc::sleep(30);
+                libc::_exit(0);
+            }
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for SleepingChild {
+    fn drop(&mut self) {
+        // SAFETY: the process is our child and hasn't been waited for.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_forked_child_does_not_keep_the_lock() {
+    let ns = test_namespace();
+    let options = persistent(None, 0);
+    let b = SharedBackend::create_with(&ns, HEADER + 64, 1.0, options).unwrap();
+    let lock = NamespaceLock::acquire(&ns).unwrap();
+    let _child = SleepingChild::fork();
+    // The child's exit from the lock must not release ours.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(NamespaceLock::acquire_briefly(&ns).is_err());
+    drop(lock);
+    let b = with_timeout(move || {
+        for _ in 0..4 {
+            b.append(&[1; 60]).unwrap();
+        }
+        b
+    });
+    assert_eq!(b.chunk_count(), 4);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+}
+
+#[test]
+fn killing_the_holder_frees_the_lock_despite_its_child() {
+    let ns = test_namespace();
+    // Everything that is set up once, before forking.
+    drop(NamespaceLock::acquire(&ns).unwrap());
+    let mut pipe = [0; 2];
+    // SAFETY: `pipe` has room for two descriptors.
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // SAFETY: the child takes the lock, forks, reports the grandchild and dies. It uses
+    // no lock of this process, and the C library keeps malloc usable after a fork.
+    let holder = unsafe { libc::fork() };
+    assert!(holder >= 0);
+    if holder == 0 {
+        let lock = NamespaceLock::acquire(&ns);
+        // SAFETY: as above.
+        unsafe {
+            let sleeper = if lock.is_ok() { libc::fork() } else { -1 };
+            if sleeper == 0 {
+                libc::sleep(30);
+                libc::_exit(0);
+            }
+            libc::write(pipe[1], (&sleeper as *const libc::pid_t).cast(), 4);
+            libc::kill(libc::getpid(), libc::SIGKILL);
+        }
+    }
+    let mut sleeper: libc::pid_t = 0;
+    // SAFETY: valid buffer; `holder` is our child.
+    unsafe {
+        assert_eq!(libc::read(pipe[0], (&mut sleeper as *mut libc::pid_t).cast(), 4), 4);
+        libc::waitpid(holder, std::ptr::null_mut(), 0);
+        libc::close(pipe[0]);
+        libc::close(pipe[1]);
+    }
+    assert!(sleeper > 0, "the holder couldn't take the lock or fork");
+    let result = NamespaceLock::acquire(&ns).map(NamespaceLock::remove);
+    // SAFETY: the grandchild still sleeps, so the ID is its own.
+    unsafe { libc::kill(sleeper, libc::SIGKILL) };
+    result.unwrap();
+}
+
+#[test]
+fn a_frozen_lock_holder_is_an_error_not_a_hang() {
+    let ns = test_namespace();
+    let b = SharedBackend::create_with(&ns, HEADER + 64, 1.0, persistent(None, 0)).unwrap();
+    let h = b.append_on(0, &[1; 60]).unwrap();
+    assert!(b.acknowledge(&h));
+    b.store.chunk(h.page_id).unwrap().unwrap().seal();
+    let frozen = NamespaceLock::acquire(&ns).unwrap();
+    let b = with_timeout(move || {
+        match b.append_on(0, &[2; 60]) {
+            Err(BlobError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(b.cleanup_chunks(None, 0), 0);
+        b
+    });
+    drop(frozen);
+    b.append_on(0, &[2; 60]).unwrap();
+    assert_eq!(b.cleanup_chunks(None, 0), 1);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+}
