@@ -1324,6 +1324,19 @@ fn stress_with_limit_loses_nothing() {
     });
 }
 
+#[test]
+fn a_writer_overtaken_by_free_chunk_does_not_report_success() {
+    let b = SharedBackend::create(&test_namespace(), HEADER + 128, None).unwrap();
+    let chunk = b.store.chunk(0).unwrap().unwrap();
+    // A writer that is descheduled before or while it copies.
+    let reservation = chunk.reserve(8).unwrap();
+    chunk.seal();
+    assert_eq!(b.stale_chunks(0).len(), 1);
+    assert!(b.free_chunk(b.stale_chunks(0)[0]));
+    chunk.write(reservation, &[3; 8]);
+    assert!(!chunk.finish_write(now_ms()), "handed out a handle to a freed chunk");
+}
+
 // ── Namespace lock ───────────────────────────────────────────────────────
 
 #[test]

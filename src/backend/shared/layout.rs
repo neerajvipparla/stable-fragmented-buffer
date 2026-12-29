@@ -258,7 +258,7 @@ struct ChunkHeader {
     /// The usage word when [`Chunk::idle_ms`] last saw it change, and that time.
     idle_usage: AtomicU64,
     idle_since: AtomicU64,
-    /// Latest handle completed after sealing, or MAX once TTL cleanup won.
+    /// Latest handle completed after sealing, or MAX once the chunk is to be freed.
     late_write: AtomicU64,
     _pad1: [u64; 7],
 
@@ -508,6 +508,11 @@ impl Chunk {
     pub(super) fn finish_write(&self, timestamp: u64) -> bool {
         !self.usage().sealed()
             || self.header().late_write.fetch_max(timestamp, Ordering::AcqRel) != u64::MAX
+    }
+
+    /// Make every `finish_write` from now on fail, because the chunk is about to be freed.
+    pub(super) fn refuse_late_writes(&self) {
+        self.header().late_write.store(u64::MAX, Ordering::Release);
     }
 
     pub(super) fn expire(&self, now: u64, ttl: u64) -> bool {

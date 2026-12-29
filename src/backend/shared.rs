@@ -1083,14 +1083,21 @@ impl SharedBackend {
     }
 
     /// Free a sealed chunk, whether or not its entries were acknowledged. Reads that
-    /// are in progress, here or in other processes, still complete correctly.
+    /// are in progress, here or in other processes, still complete correctly. Appends
+    /// that are still copying their data move to another chunk.
     ///
-    /// False if it is already gone or not sealed.
+    /// False if it is already gone or not sealed, or if another process holds the store's
+    /// lock for too long; then try again.
     pub fn free_chunk(&self, chunk: ChunkRef) -> bool {
         self.store
             .ready_chunks()
             .find(|(_, c)| c.id == chunk.id && c.generation == chunk.generation)
-            .is_some_and(|(index, c)| c.usage().sealed() && self.store.retire(index, &c))
+            .is_some_and(|(index, c)| {
+                c.usage().sealed() && {
+                    c.refuse_late_writes();
+                    self.store.retire(index, &c)
+                }
+            })
     }
 
     // ── Introspection ─────────────────────────────────────────────────
