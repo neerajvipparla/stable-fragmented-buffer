@@ -350,7 +350,7 @@ impl Store {
             }
             let now = now_ms();
             // Check before taking an ID: senders retrying at the limit would use them up.
-            let index = self.free_slot(now).ok_or(BlobError::OutOfMemory)?;
+            let index = self.prepare_allocation(now).ok_or(BlobError::OutOfMemory)?;
             let seq = self.ctrl.next_seq.fetch_add(1, Ordering::Relaxed);
             let id = (seq % self.id_modulus) as u32;
             let generation = (seq / self.id_modulus + 1) as u32;
@@ -395,9 +395,6 @@ impl Store {
             };
             chunk.publish();
             if self.ctrl.swap_slot(index, claim, Slot::Ready { id }) {
-                // Creating or mapping a chunk is rare, so both also let go of chunks that
-                // others have freed. A process that never runs cleanup needs that.
-                self.unmap_freed();
                 self.chunks.write().insert(id, Arc::clone(&chunk));
                 return Ok(chunk);
             }
@@ -409,7 +406,7 @@ impl Store {
     }
 
     /// A directory slot that is free right now, or `None` if the limit is reached.
-    fn free_slot(&self, now: u64) -> Option<usize> {
+    fn prepare_allocation(&self, now: u64) -> Option<usize> {
         let find = || {
             if let Some(own) = self.own_limit {
                 if self.ctrl.occupied().count() >= own as usize {
@@ -423,6 +420,9 @@ impl Store {
         self.ctrl
             .slots_used
             .fetch_max(index as u32 + 1, Ordering::AcqRel);
+        // Other processes may have unlinked chunks that only our cache keeps
+        // alive. Release their backing pages before reserving more on tmpfs.
+        self.unmap_freed();
         Some(index)
     }
 

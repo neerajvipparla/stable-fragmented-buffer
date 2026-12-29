@@ -531,6 +531,25 @@ fn limit_allows_unbounded_data_over_time() {
 }
 
 #[test]
+fn allocation_releases_unlinked_mappings_before_reserving_space() {
+    let ns = test_namespace();
+    let producer = SharedBackend::create(&ns, HEADER + 100, Some(2)).unwrap();
+    let first = producer.append_on(0, &[1; 60]).unwrap();
+    producer.append_on(0, &[2; 60]).unwrap();
+    producer.worker.stop();
+    producer.worker.jobs.lock().prefault.clear();
+    let cached = Arc::downgrade(&producer.store.chunk(first.page_id).unwrap().unwrap());
+    let consumer = SharedBackend::attach(&ns, None).unwrap();
+    assert!(consumer.acknowledge(&first));
+    assert_eq!(consumer.cleanup_chunks(None, 0), 1);
+    assert!(cached.upgrade().is_some());
+
+    assert!(producer.store.prepare_allocation(now_ms()).is_some());
+    assert!(cached.upgrade().is_none());
+    assert_eq!(mapped(&producer), 1);
+}
+
+#[test]
 fn appends_at_the_limit_reclaim_read_chunks_without_a_cleanup_thread() {
     let b = SharedBackend::create(&test_namespace(), HEADER + 1000, Some(2)).unwrap();
     for i in 0..100 {
