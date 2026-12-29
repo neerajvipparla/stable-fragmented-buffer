@@ -441,6 +441,28 @@ fn ttl_and_late_writer_cannot_both_win() {
 }
 
 #[test]
+fn stale_head_cannot_append_before_directory_publication() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 128, None).unwrap();
+    let index = b.store.prepare_allocation(now_ms()).unwrap();
+    let lock = b.store.lock_for_creation().unwrap();
+    b.store.claim_slot(&lock, index, 17, 2).unwrap();
+    let name = b.chunk_object_name(17);
+    let pending = Chunk::create(&name, HEADER + 128, 17, 2, false, Some(lock)).unwrap();
+    pending.publish(index);
+    b.store.ctrl.shard_heads[0].store(17, Ordering::SeqCst);
+
+    let writer = SharedBackend::attach(&ns, None).unwrap();
+    let h = writer.append_on(0, b"published").unwrap();
+    assert_ne!(h.page_id, 17);
+    assert_eq!(pending.usage().entries(), 0);
+    assert!(!writer.store.chunks.read().contains_key(&17));
+    assert!(b.store.settle_slots(now_ms() + 60_000));
+    assert!(!exists(&name));
+    assert_eq!(b.resolve(&h, None).unwrap(), b"published");
+}
+
+#[test]
 fn shard_pointing_at_an_unusable_chunk_moves_on() {
     let ns = test_namespace();
     let b = SharedBackend::create(&ns, HEADER + 1024, None).unwrap();
@@ -599,7 +621,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     for id in [100, 101] {
         Chunk::create(&b.chunk_object_name(id), HEADER + 64, id, 1, false, None)
             .unwrap()
-            .publish();
+            .publish((id - 99) as usize);
     }
     b.worker.stop(); // no prefetching while we edit the directory
     b.store.ctrl.slots_used.store(3, Ordering::SeqCst);
@@ -949,7 +971,7 @@ fn deletion_cancels_pending_creation_and_publication() {
 
     SharedBackend::cleanup_namespace(&ns).unwrap();
     let _new = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
-    pending.publish();
+    pending.publish(slot);
     assert!(!ctrl.swap_slot(slot, claim, Slot::Ready { id: 1, generation: 1 }));
     assert!(!exists(&name));
     assert!(matches!(b.store.lock_for_creation(), Err(BlobError::NotFound)));

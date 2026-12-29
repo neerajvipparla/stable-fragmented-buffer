@@ -187,9 +187,20 @@ impl Store {
         else {
             return Ok(None);
         };
+        // Check only on a cache miss. No mapping enters the cache before
+        // directory publication, and published chunks can only be sealed.
+        if !chunk.published_in(&self.ctrl) {
+            return Ok(None);
+        }
         let mut chunks = self.chunks.write();
-        let entry = chunks.entry(id).or_insert_with(|| Arc::new(chunk));
-        Ok(Some(Arc::clone(entry)))
+        if let Some(existing) = chunks.get(&id) {
+            if !existing.is_freed() {
+                return Ok(Some(Arc::clone(existing)));
+            }
+        }
+        let chunk = Arc::new(chunk);
+        chunks.insert(id, Arc::clone(&chunk));
+        Ok(Some(chunk))
     }
 
     /// Unmap chunks that any process has freed. Their memory is only returned to the
@@ -380,7 +391,7 @@ impl Store {
                     return Err(e.into());
                 }
             };
-            chunk.publish();
+            chunk.publish(index);
             if self.ctrl.swap_slot(index, claim, Slot::Ready { id, generation }) {
                 if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
                     return Err(BlobError::NotFound);
@@ -480,10 +491,16 @@ impl Store {
             return false;
         }
         // Mark before unlinking: afterwards, only existing mappings can see the mark.
-        match self.chunk(id) {
-            Ok(Some(chunk)) if chunk.generation == generation => chunk.mark_freed(),
-            Ok(None) => {}
-            _ => return false,
+        // Recovery also handles unpublished objects. Never add them to the cache.
+        let cached = self.chunks.read().get(&id).cloned();
+        if let Some(chunk) = cached.filter(|c| c.generation == generation) {
+            chunk.mark_freed();
+        } else {
+            match Chunk::open(&self.ctrl.chunk_name(id), self.chunk_size, id) {
+                Ok(Some(chunk)) if chunk.generation == generation => chunk.mark_freed(),
+                Ok(None) => {}
+                _ => return false,
+            }
         }
         self.unlink_chunk(id);
         self.ctrl

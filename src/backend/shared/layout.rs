@@ -190,7 +190,7 @@ struct ChunkHeader {
     state: AtomicU32,
     id: AtomicU32,
     generation: AtomicU32,
-    _pad0: u32,
+    slot: AtomicU32,
     created_at: AtomicU64,
     /// When the chunk was sealed (ms); 0 = not stamped yet.
     sealed_at: AtomicU64,
@@ -324,8 +324,17 @@ impl Chunk {
     }
 
     /// Mark the chunk ready. Release: whoever sees READY sees the header.
-    pub(super) fn publish(&self) {
+    pub(super) fn publish(&self, index: usize) {
+        self.header().slot.store(index as u32, Ordering::Relaxed);
         self.header().state.store(CHUNK_READY, Ordering::Release);
+    }
+
+    /// The header is initialized before the directory CAS. A stale shard
+    /// can find the object by name during that window, even after ID wrap.
+    pub(super) fn published_in(&self, ctrl: &Ctrl) -> bool {
+        let index = self.header().slot.load(Ordering::Relaxed) as usize;
+        index < DIR_SLOTS
+            && ctrl.slot(index) == (Slot::Ready { id: self.id, generation: self.generation })
     }
 
     pub(super) fn mark_freed(&self) {
