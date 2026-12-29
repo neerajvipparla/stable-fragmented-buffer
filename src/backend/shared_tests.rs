@@ -916,6 +916,32 @@ fn version_3_store_is_refused_untouched_and_can_be_deleted() {
 }
 
 #[test]
+fn legacy_stores_with_long_names_can_be_removed() {
+    // Version 3 allowed up to 200 bytes; on macOS 23 is the longest that can hold data.
+    let prefix = test_namespace();
+    for len in [20, 23] {
+        let ns = format!("{prefix:x<len$}");
+        SharedBackend::cleanup_namespace(&ns).unwrap();
+        let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+        // SAFETY: aligned fields of a fresh version 3 control file.
+        unsafe {
+            ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+            ctrl.as_ptr().add(8).cast::<u32>().write(3);
+            ctrl.as_ptr().add(20).cast::<u32>().write(1); // chunk_count
+        }
+        Mapping::create(&legacy_chunk_name(&ns, 0), 4096).unwrap();
+
+        SharedBackend::cleanup_namespace(&ns).unwrap();
+        assert!(!exists(&legacy_chunk_name(&ns, 0)) && !exists(&ctrl_name(&ns)));
+    }
+    // Longer than any name the platform can create: nothing to remove.
+    SharedBackend::cleanup_namespace(&"x".repeat(200)).unwrap();
+    for bad in ["", "a/b", &"x".repeat(201)] {
+        assert!(SharedBackend::cleanup_namespace(bad).is_err());
+    }
+}
+
+#[test]
 fn store_id_is_checked() {
     let ns = test_namespace();
     let _a = SharedBackend::create_with(

@@ -120,6 +120,14 @@ fn validate_namespace(namespace: &str) -> Result<u64> {
     id_modulus(namespace).ok_or(BlobError::InvalidHandle)
 }
 
+/// What version 3 accepted, so that every store it could make can still be removed.
+fn validate_legacy_namespace(namespace: &str) -> Result<()> {
+    if namespace.is_empty() || namespace.len() > 200 || namespace.contains(['/', '\0']) {
+        return Err(BlobError::InvalidHandle);
+    }
+    Ok(())
+}
+
 /// The size must leave room for data, and offsets must fit in a `u32`.
 fn validate_chunk_size(chunk_size: usize) -> Result<()> {
     if chunk_size < MIN_CHUNK_SIZE {
@@ -908,7 +916,7 @@ impl SharedBackend {
     /// Processes that have it open keep the chunks they have mapped, but can't add
     /// new ones. Does nothing if there is no such store.
     pub fn cleanup_namespace(namespace: &str) -> Result<()> {
-        validate_namespace(namespace)?;
+        validate_legacy_namespace(namespace)?;
         let lock = NamespaceLock::acquire(namespace)?;
         let map = match Mapping::open(&ctrl_name(namespace), 128) {
             Ok(map) => Some(map),
@@ -917,6 +925,11 @@ impl SharedBackend {
                 return Ok(());
             }
             Err(ShmError::TooSmall) => None,
+            // Too long for this platform, so no store can have this name.
+            Err(ShmError::Os(e)) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                lock.remove();
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         };
         if let Some(map) = map {
