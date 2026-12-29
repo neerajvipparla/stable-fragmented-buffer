@@ -23,7 +23,8 @@ src/
 ├── backend/segmented.rs    # heap pages
 ├── backend/shared.rs       # SharedBackend: the cross-process store
 ├── backend/shared/layout.rs # control file and chunk header
-├── backend/shared/shm.rs   # shm objects, mappings, namespace lock
+├── backend/shared/shm.rs   # shm objects, mappings
+├── backend/shared/lock.rs  # namespace lock: an flock that forked children don't keep
 ├── lifecycle/              # background cleanup thread
 ├── types/                  # handles, Config, SharedOptions, errors
 └── profiling/              # heap-mode counters
@@ -43,7 +44,8 @@ tests/multi_process.rs      # SIGKILL and cross-process tests
 - Any process may die at any instant. Every multi-step change must be finishable by
   another process (directory slot: `Free → Allocating → Ready → Freeing → Free`).
 - `(id, generation)` is never reused within a store; transitions compare both.
-- Objects are created and unlinked under the namespace lock.
+- Objects are created and unlinked under the namespace lock. Its holder never waits for
+  anything but the kernel, and nobody waits for it without a limit.
 - A chunk accepts writes only once the directory shows it `Ready`.
 - A sealed chunk never reopens. Only sealed chunks are freed.
 - On Linux, memory is reserved before the object gets its size.

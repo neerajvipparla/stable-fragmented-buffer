@@ -53,7 +53,7 @@ debug_chunks()
 | `IncompatibleVersion` | another layout; left untouched |
 | `StoreIdMismatch` | `store_id` differs |
 | `InvalidHandle` | bad namespace, or not in shared mode |
-| `Io` | any other system error |
+| `Io` | any other system error; `TimedOut` if a frozen process holds the store's lock |
 
 ## Startup pattern
 

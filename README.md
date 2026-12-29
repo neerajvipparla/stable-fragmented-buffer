@@ -81,7 +81,11 @@ itself outlives its processes until deleted:
 On Linux, memory is reserved when a chunk is created, so a full `/dev/shm` is an
 `OutOfMemory` error rather than a later crash. `SFB_HUGEPAGES=1` opts into huge pages.
 A per-namespace file lock serializes creating and deleting objects; appends don't take it
-unless they need a new chunk.
+unless they need a new chunk. The file is `.sfb-{hash}.lock`, in `/dev/shm` on Linux and
+in `Library/Application Support/stable-fragmented-buffer` under the user's home directory
+(from the user database, not `$HOME`) on macOS. If its holder is frozen, for example by
+`SIGSTOP`, calls that need it fail with an `Io` error of kind `TimedOut` after 5 seconds;
+freeing a chunk gives up after 0.1 seconds and is tried again later.
 
 ## Configuration
 
