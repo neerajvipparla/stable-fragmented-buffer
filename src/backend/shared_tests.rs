@@ -418,6 +418,29 @@ fn chunk_is_not_freed_while_a_writer_is_copying() {
 }
 
 #[test]
+fn ttl_and_late_writer_cannot_both_win() {
+    for expire_first in [true, false] {
+        let b = SharedBackend::create(&test_namespace(), HEADER + 128, None).unwrap();
+        let chunk = b.store.chunk(0).unwrap().unwrap();
+        let reservation = chunk.reserve(8).unwrap();
+        chunk.sealed_at(1);
+        chunk.seal();
+        if expire_first {
+            assert_eq!(b.cleanup_chunks(Some(1000), 0), 1);
+        }
+
+        let offset = chunk.write(reservation, &[3; 8]);
+        let handle = OverflowHandle::new(chunk.id, offset, 8, chunk.generation);
+        assert_eq!(chunk.finish_write(handle.timestamp), !expire_first);
+        if !expire_first {
+            assert_eq!(b.cleanup_chunks(Some(1000), 0), 0);
+            assert_eq!(b.resolve(&handle, None).unwrap(), [3; 8]);
+            assert!(chunk.expire(handle.timestamp + 1001, 1000));
+        }
+    }
+}
+
+#[test]
 fn shard_pointing_at_an_unusable_chunk_moves_on() {
     let ns = test_namespace();
     let b = SharedBackend::create(&ns, HEADER + 1024, None).unwrap();
@@ -431,7 +454,7 @@ fn shard_pointing_at_an_unusable_chunk_moves_on() {
 
     // Sealed: there is room, but it must never be reopened.
     let sealed = b.store.chunk(h.page_id).unwrap().unwrap();
-    sealed.seal(now_ms());
+    sealed.seal();
     let h = b.append_on(3, b"sealed").unwrap();
     assert_ne!(h.page_id, sealed.id);
 

@@ -213,7 +213,9 @@ struct ChunkHeader {
     /// The usage word when [`Chunk::idle_ms`] last saw it change, and that time.
     idle_usage: AtomicU64,
     idle_since: AtomicU64,
-    _pad1: [u64; 8],
+    /// Latest handle completed after sealing, or MAX once TTL cleanup won.
+    late_write: AtomicU64,
+    _pad1: [u64; 7],
 
     /// Written by producers: see [`Usage`].
     usage: AtomicU64,
@@ -428,11 +430,32 @@ impl Chunk {
     ///
     /// Always safe, even while other shards still point here: the flag is in the
     /// word they CAS to reserve space, so their next append fails and moves on.
-    pub(super) fn seal(&self, now: u64) -> Usage {
+    pub(super) fn seal(&self) -> Usage {
         let h = self.header();
         let before = h.usage.fetch_or(SEALED, Ordering::AcqRel);
-        self.sealed_at(now);
+        // A time sampled before the seal might predate completed writes.
+        self.sealed_at(now_ms());
         Usage(before | SEALED)
+    }
+
+    /// Usually the seal will be later than the handle. A writer overtaken by
+    /// sealing must extend the TTL or discard its reservation and retry. The
+    /// same atomic decides both, even if cleanup paused just before retiring.
+    #[inline]
+    pub(super) fn finish_write(&self, timestamp: u64) -> bool {
+        !self.usage().sealed()
+            || self.header().late_write.fetch_max(timestamp, Ordering::AcqRel) != u64::MAX
+    }
+
+    pub(super) fn expire(&self, now: u64, ttl: u64) -> bool {
+        let late = &self.header().late_write;
+        let last = late.load(Ordering::Acquire);
+        if last == u64::MAX {
+            return true; // the expiring process may have died
+        }
+        let sealed = self.sealed_at(now_ms());
+        now.saturating_sub(sealed.max(last)) > ttl
+            && late.compare_exchange(last, u64::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// When a sealed chunk was sealed. Stamps it if the sealer died before doing so.

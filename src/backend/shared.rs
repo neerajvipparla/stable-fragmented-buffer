@@ -225,7 +225,7 @@ impl Store {
         // Seal only once there is somewhere to go, so that at the limit smaller
         // messages can still use the space that is left.
         if let Some(full) = full {
-            full.seal(now_ms());
+            full.seal();
         }
         // If this fails, a process sharing the shard moved it already. Either is fine.
         let _ = self.ctrl.shard_heads[shard].compare_exchange(
@@ -298,7 +298,7 @@ impl Store {
                     continue;
                 }
                 // A write may slip in before the seal; the count it returns is final.
-                if chunk.acked() < chunk.seal(now).entries() {
+                if chunk.acked() < chunk.seal().entries() {
                     continue;
                 }
             }
@@ -322,7 +322,7 @@ impl Store {
                 any_sealed = true;
             } else if !chunk.has_room(len) {
                 if chunk.idle_ms(now) >= IDLE_MS {
-                    chunk.seal(now);
+                    chunk.seal();
                     any_sealed = true;
                 } else if fullest
                     .as_ref()
@@ -333,7 +333,7 @@ impl Store {
             }
         }
         if let (false, Some(chunk)) = (any_sealed, fullest) {
-            chunk.seal(now);
+            chunk.seal();
         }
     }
 
@@ -521,15 +521,13 @@ impl Store {
                     }
                 }
                 // Used, but no shard points at it: a writer died while moving on.
-                usage = chunk.seal(now);
+                usage = chunk.seal();
             }
 
             let drained = chunk.acked() >= usage.entries()
                 && (usage.entries() == 0
                     || now.saturating_sub(chunk.empty_since(now)) >= decay_timeout_ms);
-            // Everything in the chunk was written before it was sealed.
-            let expired =
-                ttl_ms.is_some_and(|ttl| now.saturating_sub(chunk.sealed_at(now)) > ttl);
+            let expired = ttl_ms.is_some_and(|ttl| chunk.expire(now, ttl));
             if (drained || expired) && self.retire(index, &chunk) {
                 freed += 1;
             }
@@ -915,7 +913,8 @@ impl SharedBackend {
                 self.request(|jobs| jobs.prefetch = true);
             }
         }
-        Some(OverflowHandle::new(chunk.id, offset, len, chunk.generation))
+        let handle = OverflowHandle::new(chunk.id, offset, len, chunk.generation);
+        chunk.finish_write(handle.timestamp).then_some(handle)
     }
 
     /// Copy out the data behind a handle.
