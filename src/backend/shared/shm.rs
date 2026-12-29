@@ -141,19 +141,7 @@ impl Mapping {
         len: usize,
         lock: Option<NamespaceLock>,
     ) -> Result<Self, ShmError> {
-        let c = c_name(name)?;
-        // SAFETY: `c` is a valid C string.
-        let fd = unsafe {
-            libc::shm_open(
-                c.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(last_error());
-        }
-        let fd = Fd(fd);
+        let fd = Self::create_fd(name)?;
         // From here on deletion can find and unlink the name. Continue on
         // the descriptor without serializing the expensive reservation.
         let directory_owned = lock.is_some();
@@ -167,20 +155,38 @@ impl Mapping {
         result
     }
 
+    fn create_fd(name: &str) -> Result<Fd, ShmError> {
+        let c = c_name(name)?;
+        // SAFETY: `c` is a valid C string.
+        let fd = unsafe {
+            libc::shm_open(
+                c.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(last_error());
+        }
+        Ok(Fd(fd))
+    }
+
     fn size_and_map(fd: &Fd, len: usize) -> Result<Self, ShmError> {
+        // A nonzero size is the only thing recovery can verify before the
+        // first header load. Even a killed creator must leave that safe.
+        #[cfg(target_os = "linux")]
+        reserve(fd, len)?;
         // SAFETY: `fd` is open; the call takes no pointers.
         if unsafe { libc::ftruncate(fd.0, len as libc::off_t) } != 0 {
             return Err(last_error());
         }
         let map = Self::map(fd, len)?;
-        // Must come before the reservation: huge pages are chosen when memory is allocated.
         #[cfg(target_os = "linux")]
         if huge_pages_enabled() {
             // SAFETY: the range is our own fresh mapping. Failure only loses the optimisation.
             unsafe { libc::madvise(map.ptr.as_ptr().cast(), len, libc::MADV_HUGEPAGE) };
             map.populate_write();
         }
-        reserve(fd, len)?;
         Ok(map)
     }
 
@@ -287,22 +293,30 @@ impl Drop for Mapping {
 fn reserve(fd: &Fd, len: usize) -> Result<(), ShmError> {
     // A signal can interrupt the call, which then starts over; don't retry forever.
     for _ in 0..100 {
+        // KEEP_SIZE leaves st_size zero throughout reservation. Fail closed
+        // on filesystems that cannot provide the guarantee.
         // SAFETY: `fd` is open; the call takes no pointers.
-        match unsafe { libc::posix_fallocate(fd.0, 0, len as libc::off_t) } {
-            0 => return Ok(()),
-            libc::EINTR => continue,
-            // Can't reserve on this filesystem. tmpfs always can.
-            libc::EOPNOTSUPP | libc::ENOSYS => return Ok(()),
-            e => return Err(ShmError::Os(io::Error::from_raw_os_error(e))),
+        if unsafe { libc::fallocate(fd.0, libc::FALLOC_FL_KEEP_SIZE, 0, len as libc::off_t) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(ShmError::Os(error));
         }
     }
     Err(ShmError::Os(io::Error::from_raw_os_error(libc::EINTR)))
 }
 
-/// macOS has no equivalent; its shared memory is backed by swap, not a fixed-size mount.
-#[cfg(not(target_os = "linux"))]
-fn reserve(_fd: &Fd, _len: usize) -> Result<(), ShmError> {
-    Ok(())
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn reservation_keeps_object_inaccessible_until_sized() {
+    let name = format!("sfb-reserve-{}", std::process::id());
+    let fd = Mapping::create_fd(&name).unwrap();
+    let result = reserve(&fd, page_size());
+    let early = Mapping::open(&name, 1);
+    unlink(&name);
+    result.unwrap();
+    assert!(matches!(early, Err(ShmError::TooSmall)));
 }
 
 /// Remove an object's name. Existing mappings stay valid. Missing names are fine.
