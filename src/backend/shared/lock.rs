@@ -118,6 +118,9 @@ impl LockFile {
                 // Not kept unless it was locked, so there is never an unlocked guard.
                 let mut file = LockFd::open(lock_path(&self.namespace)?)?;
                 file.lock_current(deadline)?;
+                if file.cell >= MAX_KEPT {
+                    return Ok(NamespaceLock(Held::Once(file)));
+                }
                 *kept = Some(file);
             }
         }
@@ -181,9 +184,13 @@ fn home_dir() -> io::Result<PathBuf> {
 
 // ── Descriptors that a forked child closes ────────────────────────────────
 
-/// Most lock files that one process can have open: one per store, plus one per thread
-/// that is creating or deleting a store.
+/// Most lock files that one process can have open: those that stores keep, plus one per
+/// thread that uses another.
 const MAX_FDS: usize = 512;
+
+/// Stores beyond this many open their lock file each time. macOS allows a process only
+/// 256 open files by default.
+const MAX_KEPT: usize = 128;
 
 static FDS: [AtomicI32; MAX_FDS] = [const { AtomicI32::new(-1) }; MAX_FDS];
 

@@ -182,6 +182,7 @@ fn child() {
             }
         }
         "race" => race_child(&ns),
+        "many" => many_child(&ns),
         other => panic!("unknown role {other}"),
     }
 }
@@ -212,6 +213,24 @@ fn race_child(ns: &str) {
         };
         let handle = store.append_shared(&message(round)).unwrap();
         check(&store.resolve(&handle).unwrap());
+    }
+    say("done");
+}
+
+const MANY: u32 = 200;
+
+/// Keep more stores open than this process may have files, each with a second chunk.
+fn many_child(ns: &str) {
+    let limit = libc::rlimit { rlim_cur: 160, rlim_max: 160 };
+    // SAFETY: `limit` is valid, and this process runs nothing but this function.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let mut stores = Vec::new();
+    for n in 0..MANY {
+        let store = SharedBackend::create(&format!("{ns}{n}"), 16 * 1024, None).unwrap();
+        for _ in 0..2 {
+            store.append(&[n as u8; 15_000]).unwrap();
+        }
+        stores.push(store);
     }
     say("done");
 }
@@ -345,4 +364,18 @@ fn processes_race_to_create() {
     clean();
     assert_eq!(finished, 8, "a process failed");
     assert_eq!(creators, vec![1; RACES as usize]);
+}
+
+#[test]
+fn a_process_can_have_more_stores_than_files() {
+    let ns = "sfbmp4x";
+    let clean = || {
+        for n in 0..MANY {
+            SharedBackend::cleanup_namespace(&format!("{ns}{n}")).unwrap();
+        }
+    };
+    clean();
+    let last = Process::start("many", ns).lines().last();
+    clean();
+    assert_eq!(last.as_deref(), Some("done"));
 }
