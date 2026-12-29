@@ -15,7 +15,7 @@ fn main() {
     let config = Config {
         page_size: 1024 * 1024, // 1MB pages
         decay_timeout_ms: 50,   // Very fast decay
-        default_ttl_ms: 50,     // Very fast expiry
+        default_ttl_ms: Some(50),     // Very fast expiry
         ..Config::default()
     };
 

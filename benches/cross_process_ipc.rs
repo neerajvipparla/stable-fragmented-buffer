@@ -42,7 +42,7 @@ fn cleanup(namespace: &str) {
 }
 
 fn msgs_per_chunk() -> usize {
-    (SMALL_CHUNK - 64) / PAYLOAD
+    (SMALL_CHUNK - 384) / PAYLOAD
 }
 
 // ── Benchmark 1: cold chunk discovery latency ─────────────────────────────

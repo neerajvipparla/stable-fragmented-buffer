@@ -56,7 +56,7 @@ fn latency_append_shared(c: &mut Criterion) {
 
     for &size in &payload_sizes {
         let data = vec![0xABu8; size];
-        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+        let msgs_per_chunk = (CHUNK_SIZE - 384) / size;
         let mut hist = new_histogram();
 
         group.bench_function(format!("{}B", size), |b| {
@@ -157,7 +157,7 @@ fn latency_resolve(c: &mut Criterion) {
 fn latency_acknowledge(c: &mut Criterion) {
     const ACK_PAYLOAD: usize = 4_096;
     let data = vec![0u8; ACK_PAYLOAD];
-    let msgs_per_chunk = (CHUNK_SIZE - 128) / ACK_PAYLOAD;
+    let msgs_per_chunk = (CHUNK_SIZE - 384) / ACK_PAYLOAD;
 
     let mut group = c.benchmark_group("latency/acknowledge_shared");
     group.sample_size(10);
@@ -213,7 +213,7 @@ fn latency_acknowledge(c: &mut Criterion) {
 fn latency_roundtrip(c: &mut Criterion) {
     const RT_PAYLOAD: usize = 4_096;
     let data = vec![0xCCu8; RT_PAYLOAD];
-    let msgs_per_chunk = (CHUNK_SIZE - 128) / RT_PAYLOAD;
+    let msgs_per_chunk = (CHUNK_SIZE - 384) / RT_PAYLOAD;
 
     let mut group = c.benchmark_group("latency/roundtrip_append_resolve");
     group.sample_size(10);

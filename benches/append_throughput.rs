@@ -54,15 +54,15 @@ fn bench_append_default(c: &mut Criterion) {
 
     for &size in PAYLOAD_SIZES {
         // Skip payloads larger than one chunk's usable capacity
-        if size >= CHUNK_SIZE - 128 {
+        if size >= CHUNK_SIZE - 384 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
-        // msgs that fit in one chunk (128-byte header)
-        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+        // msgs that fit in one chunk (384-byte header)
+        let msgs_per_chunk = (CHUNK_SIZE - 384) / size;
 
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
@@ -111,14 +111,14 @@ fn bench_append_performance(c: &mut Criterion) {
     group.sample_size(150);
 
     for &size in PAYLOAD_SIZES {
-        if size >= CHUNK_SIZE - 128 {
+        if size >= CHUNK_SIZE - 384 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
-        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+        let msgs_per_chunk = (CHUNK_SIZE - 384) / size;
 
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
@@ -165,14 +165,14 @@ fn bench_append_memory_efficient(c: &mut Criterion) {
     group.sample_size(150);
 
     for &size in PAYLOAD_SIZES {
-        if size >= CHUNK_SIZE - 128 {
+        if size >= CHUNK_SIZE - 384 {
             continue;
         }
 
         let data = vec![0xABu8; size];
         group.throughput(Throughput::Bytes(size as u64));
 
-        let msgs_per_chunk = (CHUNK_SIZE - 128) / size;
+        let msgs_per_chunk = (CHUNK_SIZE - 384) / size;
 
         group.bench_with_input(
             BenchmarkId::from_parameter(size),
@@ -232,8 +232,8 @@ fn bench_chunk_overflow(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(PAYLOAD as u64));
 
     let data = vec![0xCDu8; PAYLOAD];
-    // Usable bytes per chunk = total - 64-byte header
-    let msgs_per_chunk = (SMALL_CHUNK - 64) / PAYLOAD; // ~31 for 128KB/4KB
+    // Usable bytes per chunk = total - 384-byte header
+    let msgs_per_chunk = (SMALL_CHUNK - 384) / PAYLOAD; // ~31 for 128KB/4KB
 
     group.bench_function("128kb_chunk_4kb_payload", |b| {
         b.iter_custom(|total_iters| {

@@ -37,7 +37,7 @@ fn cleanup(namespace: &str) {
 
 fn fill_n_chunks(store: &PinnedBlobStore, n_chunks: usize) -> Vec<stable_fragmented_buffer::OverflowHandle> {
     let data = vec![0xABu8; PAYLOAD_SIZE];
-    let msgs_per_chunk = (CHUNK_SIZE - 64) / PAYLOAD_SIZE; // usable capacity / payload
+    let msgs_per_chunk = (CHUNK_SIZE - 384) / PAYLOAD_SIZE; // usable capacity / payload
     let total_msgs = n_chunks * msgs_per_chunk;
 
     (0..total_msgs)
@@ -213,7 +213,7 @@ fn bench_cleanup_ttl_expiry(c: &mut Criterion) {
             |b, &chunks| {
                 b.iter(|| {
                     let config = Config {
-                        default_ttl_ms: 1,   // 1ms TTL — expires almost immediately
+                        default_ttl_ms: Some(1),   // 1ms TTL — expires almost immediately
                         decay_timeout_ms: 0,
                         ..Config::default()
                     };

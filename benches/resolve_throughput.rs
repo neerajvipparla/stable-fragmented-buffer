@@ -49,7 +49,7 @@ fn bench_resolve_hot(c: &mut Criterion) {
     group.sample_size(200);
 
     for &size in PAYLOAD_SIZES {
-        if size >= CHUNK_SIZE - 64 {
+        if size >= CHUNK_SIZE - 384 {
             continue;
         }
 
@@ -98,7 +98,7 @@ fn bench_resolve_cold(c: &mut Criterion) {
     group.sample_size(100);
 
     for &size in &[4_096usize, 65_536, 524_288] {
-        if size >= CHUNK_SIZE - 64 {
+        if size >= CHUNK_SIZE - 384 {
             continue;
         }
 
