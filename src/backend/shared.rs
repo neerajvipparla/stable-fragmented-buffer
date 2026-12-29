@@ -1,8 +1,8 @@
 //! Shared-memory backend: a blob store that many processes use at once.
 //!
 //! A store named `ns` is a control file (`/{ns}_ctrl`) and up to 16,384 data chunks
-//! (named by store instance and ID), all POSIX shared memory. Processes coordinate only through
-//! atomics in that memory. No process has a special role once the store exists, and
+//! (named by store instance and ID), all POSIX shared memory. Processes use atomics for data access
+//! and a kernel file lock for namespace changes. No process has a special role once the store exists, and
 //! any of them can be killed at any instant without harming the others.
 //!
 //! # Life of a chunk
@@ -34,7 +34,7 @@ use layout::{
     NO_CHUNK, N_SHARDS,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
-use shm::{Mapping, ShmError};
+use shm::{Mapping, NamespaceLock, ShmError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -351,6 +351,7 @@ impl Store {
             let now = now_ms();
             // Check before taking an ID: senders retrying at the limit would use them up.
             let index = self.prepare_allocation(now).ok_or(BlobError::OutOfMemory)?;
+            let lock = self.lock_for_creation()?;
             let seq = self.ctrl.next_seq.fetch_add(1, Ordering::Relaxed);
             let id = (seq % self.id_modulus) as u32;
             let generation = (seq / self.id_modulus + 1) as u32;
@@ -374,15 +375,7 @@ impl Store {
             }
 
             let name = self.ctrl.chunk_name(id);
-            let create = || Chunk::create(&name, self.chunk_size, id, generation, prefault);
-            let created = match create() {
-                Err(ShmError::Exists) => {
-                    // The ID is ours alone, so this is a leftover of an older store.
-                    shm::unlink(&name);
-                    create()
-                }
-                other => other,
-            };
+            let created = Chunk::create(&name, self.chunk_size, id, generation, prefault, Some(lock));
             let chunk = match created {
                 Ok(chunk) => Arc::new(chunk),
                 Err(e) => {
@@ -395,6 +388,9 @@ impl Store {
             };
             chunk.publish();
             if self.ctrl.swap_slot(index, claim, Slot::Ready { id }) {
+                if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
+                    return Err(BlobError::NotFound);
+                }
                 self.chunks.write().insert(id, Arc::clone(&chunk));
                 return Ok(chunk);
             }
@@ -403,6 +399,14 @@ impl Store {
             shm::unlink(&name);
         }
         Err(BlobError::OutOfMemory)
+    }
+
+    fn lock_for_creation(&self) -> Result<NamespaceLock> {
+        let lock = NamespaceLock::acquire(&self.namespace)?;
+        if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
+            return Err(BlobError::NotFound);
+        }
+        Ok(lock)
     }
 
     /// A directory slot that is free right now, or `None` if the limit is reached.
@@ -475,6 +479,8 @@ impl Store {
                     settled = true;
                 }
                 Slot::Allocating { id, since } if Slot::elapsed(since, now) > timeout => {
+                    // The allocator must have finished creating the name.
+                    let Ok(_lock) = NamespaceLock::acquire(&self.namespace) else { continue };
                     if self.ctrl.swap_slot(index, slot, Slot::Freeing { id }) {
                         self.finish_free(index, id);
                         settled = true;
@@ -541,6 +547,18 @@ impl Store {
         if self.spare().is_none() {
             // At the limit there is nothing to prefetch; the writer will deal with it.
             let _ = self.allocate(true);
+        }
+    }
+
+    fn delete_if_current(&self) {
+        if self.ctrl.state.load(Ordering::Acquire) == CTRL_CLOSED {
+            return;
+        }
+        let Ok(lock) = NamespaceLock::acquire(&self.namespace) else { return };
+        if self.is_current() {
+            unlink_all_chunks(&self.ctrl);
+            shm::unlink(&ctrl_name(&self.namespace));
+            lock.remove();
         }
     }
 
@@ -696,6 +714,7 @@ impl SharedBackend {
         if options.max_chunks == Some(0) {
             return Err(BlobError::OutOfMemory);
         }
+        let lock = NamespaceLock::acquire(namespace)?;
         let map = Mapping::create(&ctrl_name(namespace), CtrlFile::SIZE)?;
         // Can't be `None`: it was just created with this size.
         let ctrl = CtrlFile::new(map).ok_or(BlobError::NotReady)?;
@@ -719,15 +738,18 @@ impl SharedBackend {
             prefetch_threshold,
             &options,
         );
+        drop(lock);
         match backend.store.allocate(false) {
             Ok(chunk) => backend.request(|jobs| jobs.prefault.push(chunk)),
             Err(e) => {
-                shm::unlink(&ctrl_name(namespace));
+                backend.store.delete_if_current();
                 return Err(e);
             }
         }
         // Release, and last: whoever sees READY sees a complete store.
-        backend.store.ctrl.state.store(CTRL_READY, Ordering::Release);
+        backend.store.ctrl.state
+            .compare_exchange(0, CTRL_READY, Ordering::Release, Ordering::Relaxed)
+            .map_err(|_| BlobError::NotFound)?;
         Ok(backend)
     }
 
@@ -819,9 +841,13 @@ impl SharedBackend {
     /// new ones. Does nothing if there is no such store.
     pub fn cleanup_namespace(namespace: &str) -> Result<()> {
         validate_namespace(namespace)?;
+        let lock = NamespaceLock::acquire(namespace)?;
         let map = match Mapping::open(&ctrl_name(namespace), 128) {
             Ok(map) => Some(map),
-            Err(ShmError::NotFound) => return Ok(()),
+            Err(ShmError::NotFound) => {
+                lock.remove();
+                return Ok(());
+            }
             Err(ShmError::TooSmall) => None,
             Err(e) => return Err(e.into()),
         };
@@ -829,7 +855,7 @@ impl SharedBackend {
             match read_magic_and_version(&map) {
                 (CTRL_MAGIC, CTRL_VERSION) => {
                     if let Some(ctrl) = CtrlFile::new(map) {
-                        unlink_all_chunks(&ctrl, namespace);
+                        unlink_all_chunks(&ctrl);
                     }
                 }
                 (CTRL_MAGIC, 1..=3) => {
@@ -846,6 +872,7 @@ impl SharedBackend {
         }
         // Last, so that if we die before this the next caller can finish the job.
         shm::unlink(&ctrl_name(namespace));
+        lock.remove();
         Ok(())
     }
 
@@ -1082,17 +1109,16 @@ fn read_magic_and_version(map: &Mapping) -> (u64, u32) {
 
 /// Unlink every chunk of a store, and stop processes that still have it open from
 /// adding more.
-fn unlink_all_chunks(ctrl: &Ctrl, namespace: &str) {
+fn unlink_all_chunks(ctrl: &Ctrl) {
     ctrl.state.store(CTRL_CLOSED, Ordering::Release);
-    for id in ctrl.occupied().filter_map(|(_, slot)| slot.id()) {
-        shm::unlink(&ctrl.chunk_name(id));
-    }
-    // An allocator that lost its slot and was then killed leaves an object the
-    // directory doesn't know about. It will have had a recent ID.
-    if let Some(modulus) = id_modulus(namespace) {
-        let end = ctrl.next_seq.load(Ordering::Acquire);
-        for seq in end.saturating_sub(4096)..end {
-            shm::unlink(&ctrl.chunk_name((seq % modulus) as u32));
+    for (index, slot) in ctrl.occupied() {
+        if let Slot::Allocating { id, .. } = slot {
+            // Cancel publication before unlinking. If the CAS lost, the
+            // allocator already published and we still own deletion.
+            ctrl.swap_slot(index, slot, Slot::Freeing { id });
+        }
+        if let Some(id) = slot.id() {
+            shm::unlink(&ctrl.chunk_name(id));
         }
     }
 }
@@ -1112,9 +1138,8 @@ impl Drop for SharedBackend {
         self.worker.stop();
         // A forked child must not delete its parent's store, and nobody may delete a
         // newer store that took over the name.
-        if self.unlink_on_drop_in == Some(std::process::id()) && self.store.is_current() {
-            unlink_all_chunks(&self.store.ctrl, &self.store.namespace);
-            shm::unlink(&ctrl_name(&self.store.namespace));
+        if self.unlink_on_drop_in == Some(std::process::id()) {
+            self.store.delete_if_current();
         }
     }
 }

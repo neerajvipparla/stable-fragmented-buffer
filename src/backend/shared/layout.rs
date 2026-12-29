@@ -4,7 +4,7 @@
 //! Groups of fields with different writers are 128 bytes apart: that is a cache
 //! line on Apple silicon, and an adjacent-line prefetch pair on x86.
 
-use super::shm::{Mapping, ShmError};
+use super::shm::{Mapping, NamespaceLock, ShmError};
 use crate::types::now_ms;
 use std::mem::{offset_of, size_of};
 use std::ptr;
@@ -285,8 +285,9 @@ impl Chunk {
         id: u32,
         generation: u32,
         prefault: bool,
+        lock: Option<NamespaceLock>,
     ) -> Result<Self, ShmError> {
-        let map = Mapping::create(name, size)?;
+        let map = Mapping::create_locked(name, size, lock)?;
         if prefault {
             map.prefault_exclusive(); // may write zeros, so before the header
         }

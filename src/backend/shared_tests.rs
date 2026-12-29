@@ -459,7 +459,7 @@ fn shard_pointing_at_an_unusable_chunk_moves_on() {
     assert_ne!(h.page_id, sealed.id);
 
     // Not ready: the object exists, but its creator hasn't published it.
-    let _raw = Chunk::create(&b.chunk_object_name(500), HEADER + 1024, 500, 1, false).unwrap();
+    let _raw = Chunk::create(&b.chunk_object_name(500), HEADER + 1024, 500, 1, false, None).unwrap();
     head.store(500, Ordering::SeqCst);
     let h = b.append_on(3, b"not ready").unwrap();
     assert_ne!(h.page_id, 500);
@@ -597,7 +597,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
 
     // One died while allocating chunk 100, another while freeing chunk 101.
     for id in [100, 101] {
-        Chunk::create(&b.chunk_object_name(id), HEADER + 64, id, 1, false)
+        Chunk::create(&b.chunk_object_name(id), HEADER + 64, id, 1, false, None)
             .unwrap()
             .publish();
     }
@@ -855,6 +855,26 @@ fn retired_store_cannot_unlink_replacement_chunks() {
     let reader = SharedBackend::attach(&ns, None).unwrap();
     assert_eq!(reader.resolve(&a, None).unwrap(), [4; 60]);
     assert_eq!(reader.resolve(&b, None).unwrap(), [5; 60]);
+}
+
+#[test]
+fn deletion_cancels_pending_creation_and_publication() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    let ctrl = &b.store.ctrl;
+    let slot = b.store.prepare_allocation(now_ms()).unwrap();
+    let claim = Slot::Allocating { id: 1, since: Slot::clock(now_ms()) };
+    let lock = b.store.lock_for_creation().unwrap();
+    assert!(ctrl.swap_slot(slot, Slot::Free, claim));
+    let name = b.chunk_object_name(1);
+    let pending = Chunk::create(&name, HEADER + 64, 1, 1, false, Some(lock)).unwrap();
+
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    let _new = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    pending.publish();
+    assert!(!ctrl.swap_slot(slot, claim, Slot::Ready { id: 1 }));
+    assert!(!exists(&name));
+    assert!(matches!(b.store.lock_for_creation(), Err(BlobError::NotFound)));
 }
 
 #[test]
