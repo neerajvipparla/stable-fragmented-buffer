@@ -790,7 +790,8 @@ fn stale_retirement_and_recovery_cannot_touch_a_reused_slot() {
 #[test]
 fn chunk_ids_wrap_around_with_a_new_generation() {
     let ns = test_namespace();
-    let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    // No prefetch: it could take an ID before the test sets the sequence.
+    let b = SharedBackend::create_with(&ns, HEADER + 64, 1.0, persistent(None, 0)).unwrap();
     let old = b.append(&[1; 60]).unwrap();
     assert_eq!((old.page_id, old.generation), (0, 1));
 
@@ -815,6 +816,8 @@ fn chunk_ids_wrap_around_with_a_new_generation() {
     assert_eq!((new.id, new.generation), (0, 2));
     assert!(b.resolve(&old, None).is_none());
     assert!(!b.acknowledge(&old));
+    drop(b);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
 }
 
 #[test]
@@ -913,6 +916,96 @@ fn version_3_store_is_refused_untouched_and_can_be_deleted() {
     SharedBackend::cleanup_namespace(&ns).unwrap();
     assert!(!exists(&legacy_chunk_name(&ns, 0)) && !exists(&legacy_chunk_name(&ns, 1)));
     SharedBackend::create(&ns, 4096, None).unwrap();
+}
+
+#[test]
+fn legacy_stores_with_long_names_can_be_removed() {
+    // Version 3 allowed up to 200 bytes; on macOS 23 is the longest that can hold data.
+    let prefix = test_namespace();
+    for len in [20, 23] {
+        let ns = format!("{prefix:x<len$}");
+        SharedBackend::cleanup_namespace(&ns).unwrap();
+        let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+        // SAFETY: aligned fields of a fresh version 3 control file.
+        unsafe {
+            ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+            ctrl.as_ptr().add(8).cast::<u32>().write(3);
+            ctrl.as_ptr().add(20).cast::<u32>().write(1); // chunk_count
+        }
+        Mapping::create(&legacy_chunk_name(&ns, 0), 4096).unwrap();
+
+        SharedBackend::cleanup_namespace(&ns).unwrap();
+        assert!(!exists(&legacy_chunk_name(&ns, 0)) && !exists(&ctrl_name(&ns)));
+    }
+    // Longer than any name the platform can create: nothing to remove.
+    SharedBackend::cleanup_namespace(&"x".repeat(200)).unwrap();
+    for bad in ["", "a/b", &"x".repeat(201)] {
+        assert!(SharedBackend::cleanup_namespace(bad).is_err());
+    }
+}
+
+#[test]
+fn legacy_chunks_with_high_ids_are_removed() {
+    // Version 3 never reused IDs, so a long-running store's live chunks can have any.
+    let ns = test_namespace();
+    let ctrl = Mapping::create(&ctrl_name(&ns), 128).unwrap();
+    let high = (1 << 20) + 2;
+    // SAFETY: aligned fields of a fresh version 3 control file.
+    unsafe {
+        ctrl.as_ptr().cast::<u64>().write(CTRL_MAGIC);
+        ctrl.as_ptr().add(8).cast::<u32>().write(3);
+        ctrl.as_ptr().add(20).cast::<u32>().write(high + 1);
+    }
+    let name = legacy_chunk_name(&ns, high);
+    Mapping::create(&name, 4096).unwrap();
+
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    let left = exists(&name);
+    shm::unlink(&name);
+    assert!(!left);
+}
+
+#[test]
+fn forked_processes_get_different_instances() {
+    // Both children start with a copy of whatever the parent has already set up.
+    random_u64().unwrap();
+    let _ = std::collections::HashMap::<u8, u8>::new();
+    let value_in_child = || {
+        let mut fds = [0; 2];
+        let mut bytes = [0u8; 8];
+        // SAFETY: `fds` has room for both ends. The child only reads a device,
+        // writes to the pipe and exits.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let child = libc::fork();
+            if child == 0 {
+                let value = random_u64().unwrap_or(0).to_ne_bytes();
+                libc::write(fds[1], value.as_ptr().cast(), 8);
+                libc::_exit(0);
+            }
+            assert!(child > 0);
+            libc::close(fds[1]);
+            assert_eq!(libc::read(fds[0], bytes.as_mut_ptr().cast(), 8), 8);
+            libc::close(fds[0]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        u64::from_ne_bytes(bytes)
+    };
+    assert_ne!(value_in_child(), value_in_child());
+}
+
+#[test]
+fn newer_store_is_incompatible_whatever_its_state() {
+    let ns = test_namespace();
+    let _b = SharedBackend::create(&ns, 4096, None).unwrap();
+    let raw = CtrlFile::new(Mapping::open(&ctrl_name(&ns), CtrlFile::SIZE).unwrap()).unwrap();
+    raw.version.store(CTRL_VERSION + 1, Ordering::SeqCst);
+    for state in [0, CTRL_READY + 1, CTRL_READY] {
+        raw.state.store(state, Ordering::SeqCst);
+        // `NotReady` would invite the caller to delete it.
+        let open = SharedBackend::attach(&ns, None);
+        assert!(matches!(open, Err(BlobError::IncompatibleVersion)), "state {state:#x}");
+    }
 }
 
 #[test]
@@ -1110,24 +1203,29 @@ fn prefetch_threshold_is_honoured_on_create_and_open() {
 }
 
 #[test]
-fn shared_prefault_preserves_concurrent_writes() {
-    let page = shm::page_size();
-    let b = SharedBackend::create(&test_namespace(), HEADER + page * 16, None).unwrap();
-    let chunk = b.store.chunk(0).unwrap().unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for _ in 0..32 {
-                chunk.prefault_shared();
+fn shared_prefault_never_touches_the_pages() {
+    // Writers may be copying into a published chunk, so even a read would race.
+    // With access removed, any touch by us kills the child; kernel hints don't.
+    let name = test_namespace();
+    let len = shm::page_size() * 4;
+    let map = Mapping::create(&name, len).unwrap();
+    shm::unlink(&name);
+    let mut status = 0;
+    // SAFETY: the child changes and prefaults only its own copy of the mapping,
+    // then exits.
+    unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            if libc::mprotect(map.as_ptr().cast(), len, libc::PROT_NONE) != 0 {
+                libc::_exit(1);
             }
-        });
-        for value in 1..=12 {
-            let data = vec![value; page];
-            let handle = b.append(&data).unwrap();
-            assert_eq!(b.resolve(&handle, None).unwrap(), data);
+            map.prefault_shared();
+            libc::_exit(0);
         }
-    });
-    assert_eq!(chunk.read(0, (page * 12) as u32).unwrap(),
-               (1..=12).flat_map(|v| vec![v; page]).collect::<Vec<_>>());
+        assert!(child > 0);
+        assert_eq!(libc::waitpid(child, &mut status, 0), child);
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status}");
 }
 
 #[test]

@@ -26,15 +26,12 @@
 //! (shared-memory chunks). It stops automatically when the `Arc<PinnedBlobStore>`
 //! is dropped (detected via `Weak::upgrade` failure).
 //!
-//! ## For shared-mode specifically
+//! ## Shared mode
 //!
-//! `cleanup_shared()` sweeps all non-active chunks and recycles those where:
-//! 1. `ack_count >= entry_count` (all entries consumed)
-//! 2. `empty_since` exceeds `decay_timeout_ms` (grace period elapsed)
-//!
-//! Recycled chunks get a new generation counter and their header is reset
-//! atomically, so concurrent readers see a clean generation mismatch rather
-//! than corrupted data.
+//! `cleanup_shared()` frees sealed chunks that were fully acknowledged at least
+//! `decay_timeout_ms` ago, or sealed more than `default_ttl_ms` ago. Freed chunks are
+//! unlinked, not reused. It also finishes work that dead processes left behind. Any
+//! number of processes may run it. See [`SharedBackend`](crate::SharedBackend).
 
 pub mod lifecycle;
 

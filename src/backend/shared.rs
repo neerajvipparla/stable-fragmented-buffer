@@ -38,6 +38,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use lock::{LockFile, NamespaceLock};
 use shm::{Mapping, ShmError};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -77,10 +78,12 @@ fn thread_shard() -> usize {
     SHARD.try_with(|s| *s).unwrap_or(0)
 }
 
-/// A random, non-zero number.
-fn random_u64() -> u64 {
-    use std::hash::{BuildHasher, Hasher, RandomState};
-    RandomState::new().build_hasher().finish() | 1
+/// A random, non-zero number. Not `RandomState`: forked processes share its keys,
+/// and two stores with one instance would delete each other's chunks.
+fn random_u64() -> std::io::Result<u64> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_ne_bytes(bytes).max(1))
 }
 
 // ── Names ─────────────────────────────────────────────────────────────────
@@ -120,6 +123,14 @@ fn validate_namespace(namespace: &str) -> Result<u64> {
         return Err(BlobError::InvalidHandle);
     }
     id_modulus(namespace).ok_or(BlobError::InvalidHandle)
+}
+
+/// What version 3 accepted, so that every store it could make can still be removed.
+fn validate_legacy_namespace(namespace: &str) -> Result<()> {
+    if namespace.is_empty() || namespace.len() > 200 || namespace.contains(['/', '\0']) {
+        return Err(BlobError::InvalidHandle);
+    }
+    Ok(())
 }
 
 /// The size must leave room for data, and offsets must fit in a `u32`.
@@ -778,6 +789,8 @@ impl SharedBackend {
         if options.max_chunks == Some(0) {
             return Err(BlobError::OutOfMemory);
         }
+        // Before anything exists, so that failing leaves nothing behind.
+        let instance = random_u64()?;
         let lock = NamespaceLock::acquire(namespace)?;
         let map = Mapping::create(&ctrl_name(namespace), CtrlFile::SIZE)?;
         // Can't be `None`: it was just created with this size.
@@ -789,7 +802,7 @@ impl SharedBackend {
         ctrl.max_chunks
             .store(options.max_chunks.unwrap_or(0), Ordering::Relaxed);
         ctrl.store_id.store(options.store_id, Ordering::Relaxed);
-        ctrl.instance.store(random_u64(), Ordering::Relaxed);
+        ctrl.instance.store(instance, Ordering::Relaxed);
         for head in &ctrl.shard_heads {
             head.store(NO_CHUNK, Ordering::Relaxed);
         }
@@ -866,7 +879,15 @@ impl SharedBackend {
         // Acquire before interpreting either field. The creator initializes
         // them separately and publishes both with its final release.
         if ctrl.state.load(Ordering::Acquire) != CTRL_READY {
-            return Err(BlobError::NotReady);
+            // A newer layout may keep its state differently. Callers delete what is
+            // `NotReady`, so say that only of a store that could be ours.
+            let newer = ctrl.magic.load(Ordering::Relaxed) == CTRL_MAGIC
+                && !matches!(ctrl.version.load(Ordering::Relaxed), 0 | CTRL_VERSION);
+            return Err(if newer {
+                BlobError::IncompatibleVersion
+            } else {
+                BlobError::NotReady
+            });
         }
         if ctrl.magic.load(Ordering::Relaxed) != CTRL_MAGIC
             || ctrl.version.load(Ordering::Relaxed) != CTRL_VERSION
@@ -912,7 +933,7 @@ impl SharedBackend {
     /// Processes that have it open keep the chunks they have mapped, but can't add
     /// new ones. Does nothing if there is no such store.
     pub fn cleanup_namespace(namespace: &str) -> Result<()> {
-        validate_namespace(namespace)?;
+        validate_legacy_namespace(namespace)?;
         let lock = NamespaceLock::acquire(namespace)?;
         let map = match Mapping::open(&ctrl_name(namespace), 128) {
             Ok(map) => Some(map),
@@ -921,6 +942,11 @@ impl SharedBackend {
                 return Ok(());
             }
             Err(ShmError::TooSmall) => None,
+            // Too long for this platform, so no store can have this name.
+            Err(ShmError::Os(e)) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                lock.remove();
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         };
         if let Some(map) = map {
@@ -937,7 +963,9 @@ impl SharedBackend {
                     // AtomicU32 with the number of chunk IDs at offset 20.
                     let count = unsafe { &*map.as_ptr().add(20).cast::<AtomicU32>() }
                         .load(Ordering::Acquire);
-                    for id in 0..count.min(1 << 20) {
+                    // All of them: version 3 never reused IDs, and without the control
+                    // file the rest could not be found. Slow only for huge counts.
+                    for id in 0..count {
                         shm::unlink(&legacy_chunk_name(namespace, id));
                     }
                 }
