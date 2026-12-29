@@ -790,7 +790,8 @@ fn stale_retirement_and_recovery_cannot_touch_a_reused_slot() {
 #[test]
 fn chunk_ids_wrap_around_with_a_new_generation() {
     let ns = test_namespace();
-    let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    // No prefetch: it could take an ID before the test sets the sequence.
+    let b = SharedBackend::create_with(&ns, HEADER + 64, 1.0, persistent(None, 0)).unwrap();
     let old = b.append(&[1; 60]).unwrap();
     assert_eq!((old.page_id, old.generation), (0, 1));
 
@@ -815,6 +816,8 @@ fn chunk_ids_wrap_around_with_a_new_generation() {
     assert_eq!((new.id, new.generation), (0, 2));
     assert!(b.resolve(&old, None).is_none());
     assert!(!b.acknowledge(&old));
+    drop(b);
+    SharedBackend::cleanup_namespace(&ns).unwrap();
 }
 
 #[test]
