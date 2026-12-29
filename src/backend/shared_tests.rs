@@ -626,6 +626,22 @@ fn slots_of_processes_that_died_midway_are_recovered() {
 }
 
 #[test]
+fn wrapped_id_never_publishes_a_tentative_claim() {
+    let ns = test_namespace();
+    let b = SharedBackend::create(&ns, HEADER + 64, Some(2)).unwrap();
+    let h = b.append(b"live").unwrap();
+    let index = b.store.prepare_allocation(now_ms()).unwrap();
+    let lock = b.store.lock_for_creation().unwrap();
+    assert!(b.store.claim_slot(&lock, index, h.page_id).is_none());
+    assert_eq!(b.store.ctrl.slot(index), Slot::Free);
+    drop(lock);
+
+    b.store.settle_slots(now_ms() + 60_000);
+    let reader = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(reader.resolve(&h, None).unwrap(), b"live");
+}
+
+#[test]
 fn a_running_allocation_is_left_alone() {
     let b = SharedBackend::create(&test_namespace(), HEADER + 64, Some(2)).unwrap();
     let busy = Slot::Allocating {

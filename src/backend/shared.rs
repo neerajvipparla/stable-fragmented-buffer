@@ -356,23 +356,9 @@ impl Store {
             let id = (seq % self.id_modulus) as u32;
             let generation = (seq / self.id_modulus + 1) as u32;
 
-            // Claim the slot first: if we die now, others find it and take it back.
-            let claim = Slot::Allocating {
-                id,
-                since: Slot::clock(now),
+            let Some(claim) = self.claim_slot(&lock, index, id) else {
+                continue;
             };
-            if !self.ctrl.swap_slot(index, Slot::Free, claim) {
-                continue;
-            }
-            if self
-                .ctrl
-                .occupied()
-                .any(|(i, s)| i != index && s.id() == Some(id))
-            {
-                // IDs wrapped around to a chunk that still exists.
-                self.ctrl.swap_slot(index, claim, Slot::Free);
-                continue;
-            }
 
             let name = self.ctrl.chunk_name(id);
             let created = Chunk::create(&name, self.chunk_size, id, generation, prefault, Some(lock));
@@ -399,6 +385,16 @@ impl Store {
             shm::unlink(&name);
         }
         Err(BlobError::OutOfMemory)
+    }
+
+    /// Only publish a recoverable claim after checking for ID wrap. The
+    /// namespace lock excludes other claimants until the name exists.
+    fn claim_slot(&self, _lock: &NamespaceLock, index: usize, id: u32) -> Option<Slot> {
+        if self.ctrl.occupied().any(|(_, s)| s.id() == Some(id)) {
+            return None;
+        }
+        let claim = Slot::Allocating { id, since: Slot::clock(now_ms()) };
+        self.ctrl.swap_slot(index, Slot::Free, claim).then_some(claim)
     }
 
     fn lock_for_creation(&self) -> Result<NamespaceLock> {
