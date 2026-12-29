@@ -1027,6 +1027,23 @@ fn corrupt_handles_are_rejected() {
 // ── 8.2 / 8.4: expiry and prefetching ────────────────────────────────────
 
 #[test]
+fn decay_starts_at_the_later_of_seal_and_final_ack() {
+    for ack_first in [true, false] {
+        let b = SharedBackend::create(&test_namespace(), HEADER + 128, None).unwrap();
+        let h = b.append_on(0, &[1; 80]).unwrap();
+        if ack_first {
+            assert!(b.acknowledge(&h));
+        }
+        b.append_on(0, &[2; 80]).unwrap();
+        if !ack_first {
+            assert!(b.acknowledge(&h));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(b.cleanup_chunks(None, 10), 1, "first sweep after decay");
+    }
+}
+
+#[test]
 fn without_a_ttl_unread_data_never_expires() {
     let b = SharedBackend::create(&test_namespace(), HEADER + 64, None).unwrap();
     let mut h = b.append_on(0, &[1; 60]).unwrap();

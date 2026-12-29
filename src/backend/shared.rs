@@ -586,7 +586,7 @@ impl Store {
 
             let drained = chunk.acked() >= usage.entries()
                 && (usage.entries() == 0
-                    || now.saturating_sub(chunk.empty_since(now)) >= decay_timeout_ms);
+                    || now.saturating_sub(chunk.empty_since()) >= decay_timeout_ms);
             let expired = ttl_ms.is_some_and(|ttl| chunk.expire(now, ttl));
             if (drained || expired) && self.retire(index, &chunk) {
                 freed += 1;

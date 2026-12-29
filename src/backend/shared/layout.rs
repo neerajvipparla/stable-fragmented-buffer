@@ -194,7 +194,7 @@ struct ChunkHeader {
     created_at: AtomicU64,
     /// When the chunk was sealed (ms); 0 = not stamped yet.
     sealed_at: AtomicU64,
-    /// When cleanup first saw it fully acknowledged (ms); 0 = not yet.
+    /// When both sealed and fully acknowledged (ms); 0 = not yet.
     empty_since: AtomicU64,
     /// The usage word when [`Chunk::idle_ms`] last saw it change, and that time.
     idle_usage: AtomicU64,
@@ -207,9 +207,9 @@ struct ChunkHeader {
     usage: AtomicU64,
     _pad2: [u64; 15],
 
-    /// Written by consumers.
-    acked: AtomicU32,
-    _pad3: [u32; 31],
+    /// Low half: acknowledgements. High half: final entry count at seal.
+    acked: AtomicU64,
+    _pad3: [u64; 15],
 }
 
 pub(crate) const CHUNK_HEADER_SIZE: usize = size_of::<ChunkHeader>();
@@ -431,7 +431,15 @@ impl Chunk {
         let before = h.usage.fetch_or(SEALED, Ordering::AcqRel);
         // A time sampled before the seal might predate completed writes.
         self.sealed_at(now_ms());
-        Usage(before | SEALED)
+        let final_usage = Usage(before | SEALED);
+        // Whichever happens last (seal or final ack) sees the other in
+        // this word's modification order and starts decay.
+        let count = final_usage.entries();
+        let acked = h.acked.fetch_or(u64::from(count) << 32, Ordering::AcqRel) as u32;
+        if acked == count {
+            self.empty_since();
+        }
+        final_usage
     }
 
     /// Usually the seal will be later than the handle. A writer overtaken by
@@ -459,9 +467,13 @@ impl Chunk {
         stamp(&self.header().sealed_at, now)
     }
 
-    /// When the chunk was first seen fully acknowledged, stamping it if this is it.
-    pub(super) fn empty_since(&self, now: u64) -> u64 {
-        stamp(&self.header().empty_since, now)
+    /// Cleanup can supply a missing stamp if the final reader or sealer died.
+    pub(super) fn empty_since(&self) -> u64 {
+        let cell = &self.header().empty_since;
+        match cell.load(Ordering::Acquire) {
+            0 => stamp(cell, now_ms()),
+            since => since,
+        }
     }
 
     /// How long the chunk has gone without a write, as far as calls to this function
@@ -484,11 +496,14 @@ impl Chunk {
 
     pub(super) fn ack(&self) {
         // Release: the reader's copy happens before anyone sees the chunk as fully read.
-        self.header().acked.fetch_add(1, Ordering::Release);
+        let before = self.header().acked.fetch_add(1, Ordering::Release);
+        if (before as u32).wrapping_add(1) == (before >> 32) as u32 {
+            self.empty_since();
+        }
     }
 
     pub(super) fn acked(&self) -> u32 {
-        self.header().acked.load(Ordering::Acquire)
+        self.header().acked.load(Ordering::Acquire) as u32
     }
 }
 
