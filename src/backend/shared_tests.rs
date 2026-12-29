@@ -906,6 +906,27 @@ fn prefetch_threshold_is_honoured_on_create_and_open() {
 }
 
 #[test]
+fn shared_prefault_preserves_concurrent_writes() {
+    let page = shm::page_size();
+    let b = SharedBackend::create(&test_namespace(), HEADER + page * 16, None).unwrap();
+    let chunk = b.store.chunk(0).unwrap().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..32 {
+                chunk.prefault_shared();
+            }
+        });
+        for value in 1..=12 {
+            let data = vec![value; page];
+            let handle = b.append(&data).unwrap();
+            assert_eq!(b.resolve(&handle, None).unwrap(), data);
+        }
+    });
+    assert_eq!(chunk.read(0, (page * 12) as u32).unwrap(),
+               (1..=12).flat_map(|v| vec![v; page]).collect::<Vec<_>>());
+}
+
+#[test]
 fn append_does_not_wait_for_the_prefetch() {
     let b = Arc::new(SharedBackend::create(&test_namespace(), HEADER + 100, None).unwrap());
     b.append_on(0, &[1; 10]).unwrap();

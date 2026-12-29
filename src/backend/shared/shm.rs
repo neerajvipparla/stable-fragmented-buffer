@@ -183,14 +183,13 @@ impl Mapping {
         }
     }
 
-    /// Fault in every page while others may be writing: never modifies memory.
+    /// Once published, only the kernel can safely prefault these pages. Even
+    /// volatile reads would race with producers copying into their reservations.
     pub(super) fn prefault_shared(&self) {
-        if self.populate_write() {
-            return;
-        }
-        for offset in (0..self.len).step_by(page_size()) {
-            // SAFETY: in bounds. The value is discarded, so a concurrent write is harmless.
-            unsafe { self.as_ptr().add(offset).read_volatile() };
+        if !self.populate_write() {
+            // SAFETY: this is a live, page-aligned mapping. WILLNEED is a hint,
+            // so the worst case is that producers still fault pages on demand.
+            unsafe { libc::madvise(self.as_ptr().cast(), self.len, libc::MADV_WILLNEED) };
         }
     }
 
