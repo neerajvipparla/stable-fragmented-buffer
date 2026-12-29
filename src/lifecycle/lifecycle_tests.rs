@@ -352,13 +352,13 @@ fn test_cleanup_removes_shm_files() {
     let freed_chunk_id = h0.page_id;
     println!("[1] Wrote to chunk {} and overflowed", freed_chunk_id);
 
+    let shm_path = format!("/{}", backend.chunk_object_name(freed_chunk_id));
     backend.acknowledge(&h0);
     let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!("[2] Acked and cleaned up -> freed {} chunk(s)", freed);
 
     #[cfg(unix)]
     {
-        let shm_path = format!("/{}_data_{}", ns, freed_chunk_id);
         let shm_name = std::ffi::CString::new(shm_path.as_str()).unwrap();
         let fd = unsafe { libc::shm_open(shm_name.as_ptr(), libc::O_RDONLY, 0o600) };
         println!(

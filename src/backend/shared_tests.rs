@@ -384,8 +384,8 @@ fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T 
         .expect("timed out or panicked")
 }
 
-fn chunk_exists(ns: &str, id: u32) -> bool {
-    Mapping::open(&chunk_name(ns, id), 1).is_ok()
+fn exists(name: &str) -> bool {
+    Mapping::open(name, 1).is_ok()
 }
 
 fn mapped(backend: &SharedBackend) -> usize {
@@ -436,11 +436,11 @@ fn shard_pointing_at_an_unusable_chunk_moves_on() {
     assert_ne!(h.page_id, sealed.id);
 
     // Not ready: the object exists, but its creator hasn't published it.
-    let _raw = Chunk::create(&chunk_name(&ns, 500), HEADER + 1024, 500, 1, false).unwrap();
+    let _raw = Chunk::create(&b.chunk_object_name(500), HEADER + 1024, 500, 1, false).unwrap();
     head.store(500, Ordering::SeqCst);
     let h = b.append_on(3, b"not ready").unwrap();
     assert_ne!(h.page_id, 500);
-    shm::unlink(&chunk_name(&ns, 500));
+    shm::unlink(&b.chunk_object_name(500));
 
     // Freed, with the chunk still mapped here.
     b.append_on(3, &[0; 1024]).unwrap(); // moves on
@@ -555,7 +555,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
 
     // One died while allocating chunk 100, another while freeing chunk 101.
     for id in [100, 101] {
-        Chunk::create(&chunk_name(&ns, id), HEADER + 64, id, 1, false)
+        Chunk::create(&b.chunk_object_name(id), HEADER + 64, id, 1, false)
             .unwrap()
             .publish();
     }
@@ -577,7 +577,7 @@ fn slots_of_processes_that_died_midway_are_recovered() {
     b.append(&[2; 60]).unwrap();
     b.append(&[3; 60]).unwrap();
     assert!(b.append(&[4; 60]).is_err());
-    assert!(!chunk_exists(&ns, 100) && !chunk_exists(&ns, 101));
+    assert!(!exists(&b.chunk_object_name(100)) && !exists(&b.chunk_object_name(101)));
 
     // Had the allocator only been slow, it would now find that it lost its slot.
     assert!(!ctrl.swap_slot(1, dead, Slot::Ready { id: 100 }));
@@ -737,14 +737,14 @@ fn version_3_store_is_refused_untouched_and_can_be_deleted() {
         ctrl.as_ptr().add(20).cast::<u32>().write(2); // chunk_count
     }
     for id in 0..2 {
-        Mapping::create(&chunk_name(&ns, id), 4096).unwrap();
+        Mapping::create(&legacy_chunk_name(&ns, id), 4096).unwrap();
     }
     let open = SharedBackend::attach(&ns, None);
     assert!(matches!(open, Err(BlobError::IncompatibleVersion)));
-    assert!(chunk_exists(&ns, 0) && chunk_exists(&ns, 1));
+    assert!(exists(&legacy_chunk_name(&ns, 0)) && exists(&legacy_chunk_name(&ns, 1)));
 
     SharedBackend::cleanup_namespace(&ns).unwrap();
-    assert!(!chunk_exists(&ns, 0) && !chunk_exists(&ns, 1));
+    assert!(!exists(&legacy_chunk_name(&ns, 0)) && !exists(&legacy_chunk_name(&ns, 1)));
     SharedBackend::create(&ns, 4096, None).unwrap();
 }
 
@@ -777,9 +777,11 @@ fn store_outlives_its_creator_unless_asked_otherwise() {
 
     let b = SharedBackend::attach(&ns, None).unwrap();
     assert_eq!(b.resolve(&h, None).unwrap(), b"still here");
+    let name = b.chunk_object_name(h.page_id);
+    assert!(exists(&name));
     drop(b);
     SharedBackend::cleanup_namespace(&ns).unwrap();
-    assert!(!chunk_exists(&ns, h.page_id));
+    assert!(!exists(&name));
 
     // With unlink_on_drop, a store that has since taken over the name is spared.
     let old = SharedBackend::create(&ns, 4096, None).unwrap();
@@ -792,6 +794,28 @@ fn store_outlives_its_creator_unless_asked_otherwise() {
 }
 
 #[test]
+fn retired_store_cannot_unlink_replacement_chunks() {
+    let ns = test_namespace();
+    let old = SharedBackend::create(&ns, HEADER + 100, None).unwrap();
+    let first = old.append_on(0, &[1; 60]).unwrap();
+    let second = old.append_on(0, &[2; 60]).unwrap();
+    old.append_on(0, &[3; 60]).unwrap();
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+
+    let new = SharedBackend::create(&ns, HEADER + 100, None).unwrap();
+    let a = new.append_on(0, &[4; 60]).unwrap();
+    let b = new.append_on(0, &[5; 60]).unwrap();
+    assert_eq!((a.page_id, b.page_id), (first.page_id, second.page_id));
+    assert!(old.free_chunk(ChunkRef { id: first.page_id, generation: first.generation }));
+    assert!(old.acknowledge(&second));
+    assert_eq!(old.cleanup_chunks(None, 0), 1);
+
+    let reader = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(reader.resolve(&a, None).unwrap(), [4; 60]);
+    assert_eq!(reader.resolve(&b, None).unwrap(), [5; 60]);
+}
+
+#[test]
 fn deleted_store_gets_no_new_chunks() {
     let ns = test_namespace();
     let b = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
@@ -799,18 +823,18 @@ fn deleted_store_gets_no_new_chunks() {
     SharedBackend::cleanup_namespace(&ns).unwrap();
     assert_eq!(b.resolve(&h, None).unwrap(), [1; 40]);
     assert!(matches!(b.append(&[1; 60]), Err(BlobError::NotFound)));
-    assert!((0..5).all(|id| !chunk_exists(&ns, id)));
+    assert!((0..5).all(|id| !exists(&b.chunk_object_name(id))));
 }
 
 #[test]
 fn undersized_chunk_object_is_not_mapped() {
     let ns = test_namespace();
     let b = SharedBackend::create(&ns, 1024 * 1024, None).unwrap();
-    let _small = Mapping::create(&chunk_name(&ns, 50), 4096).unwrap();
+    let _small = Mapping::create(&b.chunk_object_name(50), 4096).unwrap();
     let handle = OverflowHandle::new(50, 900_000, 1000, 1);
     assert!(b.resolve(&handle, None).is_none());
     assert!(!b.acknowledge(&handle));
-    shm::unlink(&chunk_name(&ns, 50));
+    shm::unlink(&b.chunk_object_name(50));
 }
 
 #[test]

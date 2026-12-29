@@ -1,7 +1,7 @@
 //! Shared-memory backend: a blob store that many processes use at once.
 //!
 //! A store named `ns` is a control file (`/{ns}_ctrl`) and up to 16,384 data chunks
-//! (`/{ns}_data_{id}`), all POSIX shared memory. Processes coordinate only through
+//! (named by store instance and ID), all POSIX shared memory. Processes coordinate only through
 //! atomics in that memory. No process has a special role once the store exists, and
 //! any of them can be killed at any instant without harming the others.
 //!
@@ -87,12 +87,21 @@ fn ctrl_name(namespace: &str) -> String {
     format!("{namespace}_ctrl")
 }
 
-fn chunk_name(namespace: &str, id: u32) -> String {
+fn legacy_chunk_name(namespace: &str, id: u32) -> String {
     format!("{namespace}_data_{id}")
 }
 
+impl Ctrl {
+    /// Independent of the public namespace, so stale mappings can never open or
+    /// unlink the replacement store's objects. Fits even on macOS.
+    fn chunk_name(&self, id: u32) -> String {
+        let instance = self.instance.load(Ordering::Relaxed);
+        format!("sfb{instance:016x}-{id:08x}")
+    }
+}
+
 /// Chunk IDs run from 0 to this, then start again with the next generation. It is
-/// as large as possible while names still fit; macOS allows only 31 characters.
+/// kept compatible with the original v4 namespace limits.
 ///
 /// `None` if the namespace leaves too little room.
 fn id_modulus(namespace: &str) -> Option<u64> {
@@ -157,7 +166,7 @@ impl Store {
     }
 
     fn unlink_chunk(&self, id: u32) {
-        shm::unlink(&chunk_name(&self.namespace, id));
+        shm::unlink(&self.ctrl.chunk_name(id));
     }
 
     // ── Mapping ───────────────────────────────────────────────────────
@@ -174,7 +183,7 @@ impl Store {
             return Ok(None);
         }
         self.unmap_freed();
-        let Some(chunk) = Chunk::open(&chunk_name(&self.namespace, id), self.chunk_size, id)?
+        let Some(chunk) = Chunk::open(&self.ctrl.chunk_name(id), self.chunk_size, id)?
         else {
             return Ok(None);
         };
@@ -364,7 +373,7 @@ impl Store {
                 continue;
             }
 
-            let name = chunk_name(&self.namespace, id);
+            let name = self.ctrl.chunk_name(id);
             let create = || Chunk::create(&name, self.chunk_size, id, generation, prefault);
             let created = match create() {
                 Err(ShmError::Exists) => {
@@ -831,7 +840,7 @@ impl SharedBackend {
                     let count = unsafe { &*map.as_ptr().add(20).cast::<AtomicU32>() }
                         .load(Ordering::Acquire);
                     for id in 0..count.min(1 << 20) {
-                        shm::unlink(&chunk_name(namespace, id));
+                        shm::unlink(&legacy_chunk_name(namespace, id));
                     }
                 }
                 _ => {}
@@ -840,6 +849,11 @@ impl SharedBackend {
         // Last, so that if we die before this the next caller can finish the job.
         shm::unlink(&ctrl_name(namespace));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_object_name(&self, id: u32) -> String {
+        self.store.ctrl.chunk_name(id)
     }
 
     fn request(&self, add: impl FnOnce(&mut Jobs)) {
@@ -1072,14 +1086,14 @@ fn read_magic_and_version(map: &Mapping) -> (u64, u32) {
 fn unlink_all_chunks(ctrl: &Ctrl, namespace: &str) {
     ctrl.state.store(CTRL_CLOSED, Ordering::Release);
     for id in ctrl.occupied().filter_map(|(_, slot)| slot.id()) {
-        shm::unlink(&chunk_name(namespace, id));
+        shm::unlink(&ctrl.chunk_name(id));
     }
     // An allocator that lost its slot and was then killed leaves an object the
     // directory doesn't know about. It will have had a recent ID.
     if let Some(modulus) = id_modulus(namespace) {
         let end = ctrl.next_seq.load(Ordering::Acquire);
         for seq in end.saturating_sub(4096)..end {
-            shm::unlink(&chunk_name(namespace, (seq % modulus) as u32));
+            shm::unlink(&ctrl.chunk_name((seq % modulus) as u32));
         }
     }
 }
