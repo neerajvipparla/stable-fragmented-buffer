@@ -1,7 +1,7 @@
 //! Core lifecycle manager implementation.
 //!
 //! Drives the background maintenance loop that handles both heap-mode
-//! page cleanup and shared-mode chunk recycling.
+//! page cleanup and shared-mode chunk cleanup.
 
 use crate::page::PinnedBlobStore;
 use std::sync::{Arc, Weak};
@@ -38,7 +38,7 @@ impl LifecycleManager {
     ///   frees those where every entry is acknowledged or TTL-expired and
     ///   the decay timeout has elapsed.
     /// - **Shared cleanup** (`cleanup_shared`): sweeps all shared-memory
-    ///   chunks, recycling those that are fully acked past the decay window.
+    ///   chunks, freeing those that are fully acked past the decay window or expired.
     ///
     /// Returns the total number of pages/chunks freed (heap + shared).
     ///

@@ -6,183 +6,96 @@ Unlike `Vec`, which reallocates and moves data on growth, this library chains fi
 
 ## Features
 
-- **Pointer Stability** — data never moves after being written
-- **Cross-Process IPC** — shared memory via `/dev/shm` (POSIX `shm_open` + `mmap`)
-- **Lock-Free Writes** — CAS loop on atomic counters, no mutexes on the hot path
-- **Elastic Lifecycle** — proactive prefetch at 80% capacity, lazy decay on scale-down
-- **TTL-Based Expiry** — automatically reclaims chunks even if consumers crash
-- **Backpressure** — configurable `max_chunks` limit prevents `/dev/shm` exhaustion
-- **Crash Recovery** — `cleanup_namespace()` removes orphaned shm files at startup
+- **Pointer stability**: data never moves after it is written
+- **Cross-process**: POSIX shared memory (`shm_open` + `mmap`), Linux and macOS
+- **Fast appends**: normally one CAS and a copy
+- **Crash safe**: any process can be killed at any instant without harming the others
+- **Cleanup**: acknowledged chunks are freed after a grace period; an optional TTL covers lost consumers
+- **Backpressure**: a chunk limit shared by all processes
 
-## Quick Start (Shared Mode)
+## Quick start (shared mode)
 
 ```rust
-use stable_fragmented_buffer::{PinnedBlobStore, Config, BlobStoreLifecycleExt};
-use stable_fragmented_buffer::backend::shared::DEFAULT_CHUNK_SIZE;
-use std::sync::Arc;
-use std::time::Duration;
+use stable_fragmented_buffer::{BlobStoreLifecycleExt, Config, PinnedBlobStore};
+use std::{sync::Arc, time::Duration};
 
-// Creator process
-let store = Arc::new(PinnedBlobStore::new_shared(
-    Config::default(),
-    "myapp",            // namespace -> /dev/shm/myapp_ctrl, /dev/shm/myapp_data_0, ...
-    DEFAULT_CHUNK_SIZE, // 32 MB per chunk
-)?);
-
-// Start background cleanup (recycles acked + TTL-expired chunks)
+// Creator: deletes the store on drop.
+let store = Arc::new(PinnedBlobStore::new_shared(Config::default(), "myapp", 32 << 20)?);
 store.start_cleanup(Duration::from_millis(100));
 
-// Write data — returns a 24-byte handle (not a pointer)
-let handle = store.append_shared(b"hello world")?;
+let handle = store.append_shared(b"hello world")?; // 24-byte handle, not a pointer
 
-// Read data — returns an owned copy safe from concurrent cleanup
-let data = store.resolve(&handle).unwrap();
-assert_eq!(data, b"hello world");
-
-// Mark as consumed — enables cleanup
-store.acknowledge_shared(&handle);
-```
-
-```rust
-// Attacher process (any number of processes can attach)
-let store = PinnedBlobStore::attach_shared(Config::default(), "myapp")?;
-
-// Resolve the same handle (received via ring buffer, pipe, etc.)
-if let Some(data) = store.resolve(&handle) {
-    process(&data);
-    store.acknowledge_shared(&handle);
+// Any process: receive the handle (ring buffer, pipe, ...), then
+let reader = PinnedBlobStore::attach_shared(Config::default(), "myapp")?;
+if let Some(data) = reader.resolve(&handle) {
+    assert_eq!(data, b"hello world");
+    reader.acknowledge_shared(&handle); // exactly once per entry
 }
 ```
 
-## Architecture
+`create_shared` and `open_shared` take `SharedOptions`:
 
-```
-┌─────────────────────────────────────────────────────┐
-│           PinnedBlobStore (Public API)               │
-│  append_shared() -> OverflowHandle                  │
-│  resolve() -> Option<Vec<u8>>                       │
-│  acknowledge_shared()    cleanup_shared()           │
-├─────────────────────────────────────────────────────┤
-│        LifecycleManager ("Elastic Brain")           │
-│  Prefetch: pre-alloc next chunk at 80% usage        │
-│  Ack cleanup: free when all entries acked + decay   │
-│  TTL expiry: free when first_write_ts > ttl_ms      │
-│  Real cleanup: shm_unlink + munmap (frees tmpfs)    │
-├─────────────────────────────────────────────────────┤
-│           SharedBackend (/dev/shm)                  │
-│  Control file (128B): magic, write_head, chunk_count│
-│  Data chunks (default 32MB each):                   │
-│    64B header: used, gen, entries, acks, timestamps  │
-│    Data region: raw bytes, CAS-reserved             │
-│  Sync: all via atomics in mmap (no OS IPC)          │
-└─────────────────────────────────────────────────────┘
-```
+- `max_chunks`: limit on chunks that exist at once. Stored in the store at creation
+  (`None` = 16,384); on open it can only be stricter for that process.
+- `store_id`: your own ID, checked on open unless 0.
+- `unlink_on_drop`: delete the store when this handle is dropped.
 
-### How Cleanup Works
+Creating never modifies an existing store: it returns `AlreadyExists`.
 
-A chunk is freed (unlinked from `/dev/shm`) when **either**:
+## Chunks
 
-1. **All entries acknowledged** (`ack_count >= entry_count`) **AND** the `decay_timeout_ms` grace period has elapsed — this is the normal path.
+A chunk is **open** (accepting appends), then **sealed** (never written again), then
+**freed** (its name is unlinked; processes that still map it can finish reading).
+A sealed chunk is freed when one of these happens:
 
-2. **TTL expired** (`now - first_write_ts > default_ttl_ms`) regardless of acknowledgement state — this handles the case where a consumer crashes and never acks. Without this, the chunk would be stuck forever.
+1. every entry was acknowledged, `decay_timeout_ms` ago;
+2. it was sealed more than `default_ttl_ms` ago (`None` = never);
+3. you call `free_chunk`, for example on one returned by `stale_chunks`.
 
-Freed chunks are truly removed: `shm_unlink` is called (freeing tmpfs memory), the mmap is unmapped, and the chunk is removed from the in-memory `BTreeMap`. New data is written to freshly allocated chunks.
+At the limit, `append_shared` first reclaims fully read chunks, then returns
+`OutOfMemory`; retry once consumers have acknowledged more. `shared_stats()` covers
+all processes, and `max_payload()` is the largest single append.
 
-### Proactive Prefetch
+## Recovery and upgrading
 
-When an `append_shared()` pushes a chunk past 80% capacity, the **next** chunk is pre-allocated (`shm_open` + `ftruncate` + `mmap`) in the background. This means the writer that eventually overflows finds the chunk already mapped — no syscall on the hot path.
+Processes that are killed leave nothing that others can't finish or reclaim. The store
+itself outlives its processes until deleted:
 
-Benchmark impact: max append latency dropped from **103us to 20us**, throughput from **4.2 GB/s to 9.2 GB/s**.
+- `open_shared` returns `NotReady` while the creator is running, or if it died. Make
+  sure no creator is running (use your own lock), then clean up and create again.
+- `IncompatibleVersion`: another layout version. It is left untouched.
+- `SharedBackend::cleanup_namespace(ns)` deletes a store of any version, even in use.
+  Run it before upgrading from version 3.
 
-### Crash Recovery
+## Names and limits
 
-If the creator process is killed (SIGKILL, OOM), `/dev/shm` files are orphaned because `Drop` never runs. Call this at application startup:
+| Item | Limit |
+|---|---|
+| Objects | `/{ns}_ctrl`, `/sfb{instance}-{id}` |
+| Namespace on macOS | 19 bytes; 14 or fewer for the full chunk ID range |
+| Chunk size | up to 4 GB, including a 384-byte header |
+| One append | at most one chunk: `chunk_size - 384` bytes |
+| Chunks at once | 16,384 |
+| Control file | 256 KB |
 
-```rust
-use stable_fragmented_buffer::SharedBackend;
-
-// Unlinks all /dev/shm files for this namespace (safe if they don't exist)
-SharedBackend::cleanup_namespace("myapp").unwrap();
-```
-
-## Memory Layout
-
-### Control File (`/dev/shm/{ns}_ctrl`, 128 bytes)
-
-| Offset | Field | Size | Type | Description |
-|--------|-------|------|------|-------------|
-| 0 | `magic` | 8 | u64 | `0x444D58505F4F5646` ("DMXP_OVF") |
-| 8 | `version` | 4 | u32 | Protocol version (1) |
-| 12 | `chunk_size` | 4 | u32 | Bytes per data chunk |
-| 16 | `write_head` | 4 | AtomicU32 | Active chunk ID for appends |
-| 20 | `chunk_count` | 4 | AtomicU32 | Highest allocated chunk + 1 |
-| 24 | `generation` | 4 | AtomicU32 | Global generation counter |
-| 28 | _(reserved)_ | 100 | - | Pad to 128 bytes |
-
-### Chunk Header (first 64 bytes of each `/dev/shm/{ns}_data_N`)
-
-| Offset | Field | Size | Type | Description |
-|--------|-------|------|------|-------------|
-| 0 | `used` | 4 | AtomicU32 | Bytes written (CAS target for append) |
-| 4 | `generation` | 4 | AtomicU32 | Recycling generation (ABA prevention) |
-| 8 | `entry_count` | 4 | AtomicU32 | Total entries appended |
-| 12 | `ack_count` | 4 | AtomicU32 | Acknowledged entries |
-| 16 | `empty_since` | 8 | AtomicU64 | Timestamp when all entries were acked |
-| 24 | `first_write_ts` | 8 | AtomicU64 | Timestamp of first append (for TTL expiry) |
-| 32 | _(reserved)_ | 32 | - | Pad to 64 bytes |
-
-Data region starts at byte 64.
+On Linux, memory is reserved when a chunk is created, so a full `/dev/shm` is an
+`OutOfMemory` error rather than a later crash. `SFB_HUGEPAGES=1` opts into huge pages.
+A per-namespace file lock serializes creating and deleting objects; appends don't take it
+unless they need a new chunk.
 
 ## Configuration
 
-```rust
-pub struct Config {
-    pub page_size: usize,        // Heap page size (default: 1 MB)
-    pub prefetch_threshold: f32, // Pre-alloc next chunk at this usage (default: 0.8)
-    pub decay_timeout_ms: u64,   // Grace period before freeing acked chunks (default: 5000)
-    pub default_ttl_ms: u64,     // Auto-expire unacked data after this (default: 30000)
-}
-```
+| Preset | Prefetch at | Decay | TTL |
+|---|---|---|---|
+| `Config::default()` | 80% | 5 s | 30 s |
+| `Config::performance()` | 70% | 2 s | 30 s |
+| `Config::memory_efficient()` | 95% | 0.5 s | 30 s |
 
-| Preset | Page Size | Prefetch | Decay | TTL |
-|--------|-----------|----------|-------|-----|
-| `Config::default()` | 1 MB | 80% | 5 s | 30 s |
-| `Config::performance()` | 2 MB | 80% | 7 s | 30 s |
-| `Config::memory_efficient()` | 512 KB | 90% | 1 s | 30 s |
+`page_size` applies to heap mode only (`append` / `get`); chunk size is an argument.
 
-SharedBackend-specific: `chunk_size` is passed to `new_shared()` (default 32 MB). `max_chunks` is passed to `new_shared_with_limit()` (default unlimited).
-
-## Capacity Limits
-
-| Constraint | Limit | Notes |
-|-----------|-------|-------|
-| Max chunks | u32::MAX - 1 (~4B) | Or `max_chunks` config |
-| Max chunk size | 4 GB (u32::MAX) | Stored as u32 in control file |
-| Max single append | chunk_size - 64 bytes | Shared mode doesn't span chunks |
-| Default data per chunk | ~33.5 million bytes | 32 MB - 64B header |
-| Practical limit | 50% of RAM | `/dev/shm` is tmpfs on Linux |
-
-## Tests
-
-33 unit tests + 2 doc-tests covering:
-- Basic CRUD, multi-chunk overflow, cross-process attach
-- Ack-based cleanup, partial ack safety, decay timeout
-- TTL-based expiry (consumer crash scenario)
-- Proactive prefetch triggering and latency reduction
-- Real `/dev/shm` file unlink verification
-- Background lifecycle thread integration
-- Concurrent append + cleanup safety
-- Active chunk corruption protection
+## Development
 
 ```bash
-cargo test                              # All tests
-cargo test lifecycle -- --nocapture     # Lifecycle tests with step-by-step trace
+cargo test
+cargo bench --bench append_throughput
 ```
-
-## Performance (Apple M-series, release mode)
-
-| Operation | Throughput | p50 | p99 | max |
-|-----------|-----------|-----|-----|-----|
-| `append_shared` | 9.2 GB/s | 0.2 us | 2.0 us | 20.9 us |
-| `resolve` | 8.3 GB/s | 0.4 us | 1.5 us | 2.9 us |
-| `acknowledge_shared` | - | 0.0 us | 0.0 us | 0.5 us |
