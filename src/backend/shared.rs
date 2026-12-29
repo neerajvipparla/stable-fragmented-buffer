@@ -844,21 +844,26 @@ impl SharedBackend {
     }
 
     fn open_ctrl(namespace: &str) -> Result<CtrlFile> {
-        // Older versions had a smaller control file, so check the version first.
         let map = Mapping::open(&ctrl_name(namespace), 128)?;
-        let (magic, version) = read_magic_and_version(&map);
-        if magic == 0 && version == 0 {
-            return Err(BlobError::NotReady);
-        }
-        if magic != CTRL_MAGIC || version != CTRL_VERSION {
-            return Err(BlobError::IncompatibleVersion);
+        if map.len() < CtrlFile::SIZE {
+            // Older layouts do not have our state word.
+            return match read_magic_and_version(&map) {
+                (0, 0) => Err(BlobError::NotReady),
+                _ => Err(BlobError::IncompatibleVersion),
+            };
         }
         let ctrl = CtrlFile::new(map).ok_or(BlobError::IncompatibleVersion)?;
-        // Acquire: pairs with the creator's final store.
-        match ctrl.state.load(Ordering::Acquire) {
-            CTRL_READY => Ok(ctrl),
-            _ => Err(BlobError::NotReady),
+        // Acquire before interpreting either field. The creator initializes
+        // them separately and publishes both with its final release.
+        if ctrl.state.load(Ordering::Acquire) != CTRL_READY {
+            return Err(BlobError::NotReady);
         }
+        if ctrl.magic.load(Ordering::Relaxed) != CTRL_MAGIC
+            || ctrl.version.load(Ordering::Relaxed) != CTRL_VERSION
+        {
+            return Err(BlobError::IncompatibleVersion);
+        }
+        Ok(ctrl)
     }
 
     fn new(

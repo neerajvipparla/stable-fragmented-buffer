@@ -837,6 +837,12 @@ fn half_made_store_cannot_be_opened() {
     // Zeroed control file.
     let raw = CtrlFile::new(Mapping::create(&ctrl_name(&ns), CtrlFile::SIZE).unwrap()).unwrap();
     assert!(matches!(open(), Err(BlobError::NotReady)));
+    // Both partial observations are possible before READY.
+    raw.magic.store(CTRL_MAGIC, Ordering::SeqCst);
+    assert!(matches!(open(), Err(BlobError::NotReady)));
+    raw.magic.store(0, Ordering::SeqCst);
+    raw.version.store(CTRL_VERSION, Ordering::SeqCst);
+    assert!(matches!(open(), Err(BlobError::NotReady)));
     // Everything written except the final marker.
     raw.magic.store(CTRL_MAGIC, Ordering::SeqCst);
     raw.version.store(CTRL_VERSION, Ordering::SeqCst);
