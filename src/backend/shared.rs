@@ -148,6 +148,8 @@ struct Store {
     own_limit: Option<u32>,
     /// Chunks mapped here, by ID.
     chunks: RwLock<BTreeMap<u32, Arc<Chunk>>>,
+    #[cfg(test)]
+    cache_sweeps: AtomicU32,
     /// Held while finding or creating a chunk, so that threads of this process that
     /// overflow together don't each allocate one.
     advance_lock: Mutex<()>,
@@ -173,7 +175,12 @@ impl Store {
 
     /// Chunk `id`, mapping it if needed. `Ok(None)` if it doesn't exist (any more)
     /// or isn't ready.
+    #[inline]
     fn chunk(&self, id: u32) -> Result<Option<Arc<Chunk>>> {
+        self.chunk_with(id, || self.unmap_freed())
+    }
+
+    fn chunk_with(&self, id: u32, on_miss: impl FnOnce()) -> Result<Option<Arc<Chunk>>> {
         if let Some(chunk) = self.chunks.read().get(&id) {
             if !chunk.is_freed() {
                 return Ok(Some(Arc::clone(chunk)));
@@ -182,7 +189,7 @@ impl Store {
         if id == NO_CHUNK {
             return Ok(None);
         }
-        self.unmap_freed();
+        on_miss();
         let Some(chunk) = Chunk::open(&self.ctrl.chunk_name(id), self.chunk_size, id)?
         else {
             return Ok(None);
@@ -206,6 +213,8 @@ impl Store {
     /// Unmap chunks that any process has freed. Their memory is only returned to the
     /// system once nobody maps them.
     fn unmap_freed(&self) {
+        #[cfg(test)]
+        self.cache_sweeps.fetch_add(1, Ordering::Relaxed);
         if !self.chunks.read().values().any(|c| c.is_freed()) {
             return;
         }
@@ -222,9 +231,15 @@ impl Store {
 
     /// Ready chunks, with their slot index.
     fn ready_chunks(&self) -> impl Iterator<Item = (usize, Arc<Chunk>)> + '_ {
-        self.ctrl.occupied().filter_map(|(i, slot)| match slot {
+        // Sweep lazily on the first miss, never once per object in the scan.
+        let mut sweep = Some(|| self.unmap_freed());
+        self.ctrl.occupied().filter_map(move |(i, slot)| match slot {
             Slot::Ready { id, generation } => {
-                let chunk = self.chunk(id).ok()??;
+                let chunk = self.chunk_with(id, || {
+                    if let Some(run) = sweep.take() {
+                        run();
+                    }
+                }).ok()??;
                 (chunk.generation == generation).then_some((i, chunk))
             }
             _ => None,
@@ -547,7 +562,8 @@ impl Store {
         let mut have_spare = false;
         for (index, slot) in self.ctrl.occupied() {
             let Slot::Ready { id, generation } = slot else { continue };
-            let chunk = match self.chunk(id) {
+            // Already swept before walking this directory.
+            let chunk = match self.chunk_with(id, || {}) {
                 Ok(Some(chunk)) if chunk.generation == generation => chunk,
                 Ok(Some(_)) => continue,
                 Ok(None) => {
@@ -872,6 +888,8 @@ impl SharedBackend {
             id_modulus,
             own_limit: options.max_chunks,
             chunks: RwLock::new(BTreeMap::new()),
+            #[cfg(test)]
+            cache_sweeps: AtomicU32::new(0),
             advance_lock: Mutex::new(()),
         };
         // Written so that NaN disables it too.

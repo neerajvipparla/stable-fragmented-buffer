@@ -57,6 +57,25 @@ fn test_attach_and_resolve() {
 } // creator drops, unlinks shm
 
 #[test]
+fn bulk_mapping_sweeps_the_cache_only_once() {
+    let ns = test_namespace();
+    let owner = SharedBackend::create(&ns, HEADER + 64, None).unwrap();
+    for _ in 1..32 {
+        owner.store.allocate(false).unwrap();
+    }
+    let reader = SharedBackend::attach(&ns, None).unwrap();
+    assert_eq!(mapped(&reader), 32);
+    assert_eq!(reader.store.cache_sweeps.load(Ordering::Relaxed), 1);
+
+    for _ in 0..8 {
+        owner.store.allocate(false).unwrap();
+    }
+    assert_eq!(reader.stats().live_chunks, 40);
+    assert_eq!(mapped(&reader), 40);
+    assert_eq!(reader.store.cache_sweeps.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn test_acknowledge() {
     let ns = test_namespace();
     let backend = SharedBackend::create(&ns, 4096, None).unwrap();
