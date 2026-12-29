@@ -995,6 +995,20 @@ fn forked_processes_get_different_instances() {
 }
 
 #[test]
+fn newer_store_is_incompatible_whatever_its_state() {
+    let ns = test_namespace();
+    let _b = SharedBackend::create(&ns, 4096, None).unwrap();
+    let raw = CtrlFile::new(Mapping::open(&ctrl_name(&ns), CtrlFile::SIZE).unwrap()).unwrap();
+    raw.version.store(CTRL_VERSION + 1, Ordering::SeqCst);
+    for state in [0, CTRL_READY + 1, CTRL_READY] {
+        raw.state.store(state, Ordering::SeqCst);
+        // `NotReady` would invite the caller to delete it.
+        let open = SharedBackend::attach(&ns, None);
+        assert!(matches!(open, Err(BlobError::IncompatibleVersion)), "state {state:#x}");
+    }
+}
+
+#[test]
 fn store_id_is_checked() {
     let ns = test_namespace();
     let _a = SharedBackend::create_with(

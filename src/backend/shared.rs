@@ -876,7 +876,15 @@ impl SharedBackend {
         // Acquire before interpreting either field. The creator initializes
         // them separately and publishes both with its final release.
         if ctrl.state.load(Ordering::Acquire) != CTRL_READY {
-            return Err(BlobError::NotReady);
+            // A newer layout may keep its state differently. Callers delete what is
+            // `NotReady`, so say that only of a store that could be ours.
+            let newer = ctrl.magic.load(Ordering::Relaxed) == CTRL_MAGIC
+                && !matches!(ctrl.version.load(Ordering::Relaxed), 0 | CTRL_VERSION);
+            return Err(if newer {
+                BlobError::IncompatibleVersion
+            } else {
+                BlobError::NotReady
+            });
         }
         if ctrl.magic.load(Ordering::Relaxed) != CTRL_MAGIC
             || ctrl.version.load(Ordering::Relaxed) != CTRL_VERSION
