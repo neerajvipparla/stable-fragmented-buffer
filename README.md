@@ -136,6 +136,7 @@ assert_eq!(store.get(&handle).unwrap(), b"hello");
 ## API
 
 [stable_fragmented_buffer_docs.md](stable_fragmented_buffer_docs.md) lists the shared-mode calls and errors.
+[docs/phases/shm-perf-fixes.md](docs/phases/shm-perf-fixes.md) explains how the shared store works inside.
 
 ## Licence
 
