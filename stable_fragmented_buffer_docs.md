@@ -2,10 +2,11 @@
 
 A shared-memory blob store for payloads too large for a ring-buffer slot. Behaviour,
 limits and configuration are in [README.md](README.md); this page is the API.
-Layout version 4. Unix only.
+Layout version 4. Linux and macOS.
 
 ```toml
 [dependencies]
+# Not published yet; `sfb` is the name DMXP uses for it.
 sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffer" }
 ```
 

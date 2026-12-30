@@ -2,17 +2,30 @@
 name = "stable-fragmented-buffer"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
+description = "Append-only store for large messages in shared or in-process memory, with stable addresses and chunk cleanup (beta)."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neerajvipparla/stable-fragmented-buffer"
+readme = "README.md"
+keywords = ["shared-memory", "ipc", "blob-store", "lock-free", "mmap"]
+categories = ["concurrency", "memory-management", "os::unix-apis"]
+include = [
+    "/src/**",
+    "/tests/**/*.rs",
+    "/examples/**/*.rs",
+    "/benches/**/*.rs",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 
 [dependencies]
 parking_lot = "0.12"
-crossbeam-channel = "0.5"  # High-performance RwLock
-thiserror = "1.0"     # Error handling
+thiserror = "1.0"         # Error handling
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"          # Unix mmap
-
-[target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["memoryapi", "winnt"] }  # Windows VirtualAlloc
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
