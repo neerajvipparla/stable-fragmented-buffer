@@ -1,15 +1,38 @@
 # stable-fragmented-buffer
 
-A high-performance, in-memory blob storage system for Rust with **pointer stability** and **cross-process shared memory** support.
+A store for byte blobs that any number of processes on one machine can write to and read from,
+through shared memory. It grows by adding fixed-size chunks, so data never moves once written.
+[DMXP](https://github.com/neerajvipparla/DMXP-MPMC) uses it for messages that are too large for a queue slot.
 
-Unlike `Vec`, which reallocates and moves data on growth, this library chains fixed-size memory chunks — once data is written, its address never changes.
+It is a beta: the shared-memory layout can change between versions, and all processes sharing a
+store must use the same version.
+
+Use it to hand large buffers between trusted processes, passing a 24-byte handle by any channel
+you like. It is not a database or a queue: nothing survives a reboot, and every process that uses
+a store can write to all of it. Shared mode works on Linux and macOS, between processes of the same user.
+
+## Install
+
+Not published yet. This works once the beta is published:
+
+```sh
+cargo add stable-fragmented-buffer
+```
+
+Until then, clone [the repository](https://github.com/neerajvipparla/stable-fragmented-buffer)
+and use a path dependency:
+
+```toml
+[dependencies]
+stable-fragmented-buffer = { path = "../stable-fragmented-buffer" }
+```
 
 ## Features
 
 - **Pointer stability**: data never moves after it is written
 - **Cross-process**: POSIX shared memory (`shm_open` + `mmap`), Linux and macOS
-- **Fast appends**: normally one CAS and a copy
-- **Crash safe**: any process can be killed at any instant without harming the others
+- **Fast appends**: normally one atomic operation and a copy
+- **Crash recovery**: a killed process does not block the others
 - **Cleanup**: acknowledged chunks are freed after a grace period; an optional TTL covers lost consumers
 - **Backpressure**: a chunk limit shared by all processes
 
@@ -97,6 +120,26 @@ freeing a chunk gives up after 0.1 seconds and is tried again later.
 | `Config::memory_efficient()` | 95% | 0.5 s | 30 s |
 
 `page_size` applies to heap mode only (`append` / `get`); chunk size is an argument.
+
+## Heap mode
+
+`append`, `get` and `acknowledge` keep data in the process's own memory, without sharing:
+
+```rust
+use stable_fragmented_buffer::PinnedBlobStore;
+
+let store = PinnedBlobStore::with_defaults()?;
+let handle = store.append(b"hello")?;
+assert_eq!(store.get(&handle).unwrap(), b"hello");
+```
+
+## API
+
+[stable_fragmented_buffer_docs.md](stable_fragmented_buffer_docs.md) lists the shared-mode calls and errors.
+
+## Licence
+
+MIT OR Apache-2.0, at your choice.
 
 ## Development
 
