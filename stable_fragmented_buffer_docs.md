@@ -6,8 +6,8 @@ Layout version 4. Linux and macOS.
 
 ```toml
 [dependencies]
-# Not published yet; `sfb` is the name DMXP uses for it.
-sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffer" }
+# `sfb` is the name DMXP uses for it.
+sfb = { package = "stable-fragmented-buffer", version = "0.1.0" }
 ```
 
 ## `PinnedBlobStore`, shared mode
