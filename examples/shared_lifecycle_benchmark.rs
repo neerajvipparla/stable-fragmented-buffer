@@ -39,8 +39,8 @@ fn main() {
     println!();
 
     let config = Config {
-        default_ttl_ms: 60_000, // 60s TTL
-        decay_timeout_ms: 500,  // 500ms decay
+        default_ttl_ms: Some(60_000), // 60s TTL
+        decay_timeout_ms: 500,        // 500ms decay
         ..Config::default()
     };
 

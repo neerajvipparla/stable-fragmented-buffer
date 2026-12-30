@@ -11,7 +11,7 @@ use super::types::now_ms;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OverflowHandle {
-    /// Chunk index in the shared arena (0..∞, maps to `/dev/shm/{ns}_data_{page_id}`)
+    /// Chunk ID within the shared store instance.
     pub page_id: u32,
     /// Byte offset within the chunk's data region
     pub offset: u32,

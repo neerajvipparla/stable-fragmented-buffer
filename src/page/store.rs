@@ -9,7 +9,9 @@ use crate::backend::segmented::SegmentedBackend;
 use crate::backend::shared::SharedBackend;
 use crate::backend::StorageBackend;
 use crate::profiling::Profiler;
-use crate::types::{BlobError, BlobHandle, Config, OverflowHandle, Result};
+use crate::types::{
+    BlobError, BlobHandle, ChunkRef, Config, OverflowHandle, Result, SharedOptions, SharedStats,
+};
 
 /// The main blob store providing pointer-stable storage.
 ///
@@ -70,20 +72,58 @@ impl PinnedBlobStore {
         Self::new(Config::default())
     }
 
-    /// Create a blob store backed by shared memory (creator process).
+    /// Create a shared-memory store, for this and other processes.
     ///
-    /// Data is stored in `/dev/shm/{namespace}_data_*` files that any process
-    /// can map. Use `attach_shared` from other processes.
+    /// Returns `AlreadyExists` if one with this name exists; that one is not modified.
+    /// See [`SharedBackend::create_with`] for details.
+    #[cfg(unix)]
+    pub fn create_shared(
+        config: Config,
+        namespace: &str,
+        chunk_size: usize,
+        options: SharedOptions,
+    ) -> Result<Self> {
+        let threshold = config.prefetch_threshold;
+        let shared = SharedBackend::create_with(namespace, chunk_size, threshold, options)?;
+        Ok(Self::from_shared(config, shared))
+    }
+
+    /// Open a shared-memory store that some process created.
+    ///
+    /// Fails with `NotFound`, `NotReady`, `IncompatibleVersion` or `StoreIdMismatch`.
+    /// See [`SharedBackend::open_with`] for details.
+    #[cfg(unix)]
+    pub fn open_shared(config: Config, namespace: &str, options: SharedOptions) -> Result<Self> {
+        let shared = SharedBackend::open_with(namespace, config.prefetch_threshold, options)?;
+        Ok(Self::from_shared(config, shared))
+    }
+
+    #[cfg(unix)]
+    fn from_shared(config: Config, shared: SharedBackend) -> Self {
+        Self {
+            backend: Arc::new(RwLock::new(Box::new(SegmentedBackend::new()))),
+            config,
+            current_page: AtomicU32::new(0),
+            high_water_mark: AtomicU32::new(0),
+            free_pages: Mutex::new(BinaryHeap::new()),
+            generation_counter: AtomicU32::new(0),
+            profiler: Profiler::new(),
+            shared: Some(shared),
+        }
+    }
+
+    /// Create a shared-memory store that is deleted when this value is dropped.
+    ///
+    /// Shorthand for [`create_shared`](Self::create_shared). Use `attach_shared` from
+    /// other processes.
     #[cfg(unix)]
     pub fn new_shared(config: Config, namespace: &str, chunk_size: usize) -> Result<Self> {
         Self::new_shared_with_limit(config, namespace, chunk_size, None)
     }
 
-    /// Create a blob store backed by shared memory with a chunk limit.
-    ///
-    /// `max_chunks`: Maximum number of `/dev/shm` chunks allowed.
-    /// When the limit is reached and no recycled chunks are available,
-    /// `append_shared()` returns `Err(OutOfMemory)`.
+    /// Like [`new_shared`](Self::new_shared), with a limit on the number of chunks that
+    /// exist at once. At the limit, `append_shared()` returns `Err(OutOfMemory)` until
+    /// consumers have acknowledged more.
     #[cfg(unix)]
     pub fn new_shared_with_limit(
         config: Config,
@@ -91,35 +131,20 @@ impl PinnedBlobStore {
         chunk_size: usize,
         max_chunks: Option<u32>,
     ) -> Result<Self> {
-        let shared = SharedBackend::create(namespace, chunk_size, max_chunks)?;
-        let backend: Box<dyn StorageBackend> = Box::new(SegmentedBackend::new());
-        Ok(Self {
-            backend: Arc::new(RwLock::new(backend)),
-            config,
-            current_page: AtomicU32::new(0),
-            high_water_mark: AtomicU32::new(0),
-            free_pages: Mutex::new(BinaryHeap::new()),
-            generation_counter: AtomicU32::new(0),
-            profiler: Profiler::new(),
-            shared: Some(shared),
-        })
+        let options = SharedOptions {
+            max_chunks,
+            store_id: 0,
+            unlink_on_drop: true,
+        };
+        Self::create_shared(config, namespace, chunk_size, options)
     }
 
-    /// Attach to an existing shared-memory blob store (non-creator process).
+    /// Attach to an existing shared-memory store.
+    ///
+    /// Shorthand for [`open_shared`](Self::open_shared) with default options.
     #[cfg(unix)]
     pub fn attach_shared(config: Config, namespace: &str) -> Result<Self> {
-        let shared = SharedBackend::attach(namespace, None)?;
-        let backend: Box<dyn StorageBackend> = Box::new(SegmentedBackend::new());
-        Ok(Self {
-            backend: Arc::new(RwLock::new(backend)),
-            config,
-            current_page: AtomicU32::new(0),
-            high_water_mark: AtomicU32::new(0),
-            free_pages: Mutex::new(BinaryHeap::new()),
-            generation_counter: AtomicU32::new(0),
-            profiler: Profiler::new(),
-            shared: Some(shared),
-        })
+        Self::open_shared(config, namespace, SharedOptions::default())
     }
 
     /// Allocate a specific page ID (internal low-level alloc)
@@ -502,9 +527,6 @@ impl PinnedBlobStore {
 
     /// Resolve an `OverflowHandle` to an owned copy of the data.
     ///
-    /// The data is copied out of the mmapped `/dev/shm` region so it
-    /// remains valid even if the underlying chunk is recycled.
-    ///
     /// Returns `None` if the handle is expired, the generation doesn't match,
     /// or the store is not in shared mode.
     pub fn resolve(&self, handle: &OverflowHandle) -> Option<Vec<u8>> {
@@ -521,7 +543,7 @@ impl PinnedBlobStore {
             .unwrap_or(false)
     }
 
-    /// Run cleanup on shared chunks, recycling fully-acknowledged ones.
+    /// Free shared chunks that are fully acknowledged or past their TTL.
     pub fn cleanup_shared(&self) -> usize {
         self.shared
             .as_ref()
@@ -529,7 +551,39 @@ impl PinnedBlobStore {
             .unwrap_or(0)
     }
 
-    /// Print debug info about all mapped shared chunks.
+    /// Largest payload one append can store: a chunk minus its header in shared mode.
+    /// In heap mode there is no such limit, so this is `usize::MAX`.
+    pub fn max_payload(&self) -> usize {
+        self.shared
+            .as_ref()
+            .map_or(usize::MAX, SharedBackend::data_capacity)
+    }
+
+    /// Statistics of the shared store across all processes. All zero in heap mode.
+    pub fn shared_stats(&self) -> SharedStats {
+        self.shared
+            .as_ref()
+            .map(SharedBackend::stats)
+            .unwrap_or_default()
+    }
+
+    /// Shared chunks that were sealed at least `min_age_ms` ago and still have
+    /// unacknowledged entries.
+    pub fn stale_chunks(&self, min_age_ms: u64) -> Vec<ChunkRef> {
+        self.shared
+            .as_ref()
+            .map(|s| s.stale_chunks(min_age_ms))
+            .unwrap_or_default()
+    }
+
+    /// Free a sealed shared chunk even though entries in it are unacknowledged. The
+    /// caller must know that nothing will need them any more. False if the chunk is
+    /// already gone or isn't sealed.
+    pub fn free_chunk(&self, chunk: ChunkRef) -> bool {
+        self.shared.as_ref().is_some_and(|s| s.free_chunk(chunk))
+    }
+
+    /// Print debug info about all shared chunks.
     pub fn debug_chunks(&self) {
         if let Some(s) = self.shared.as_ref() {
             s.debug_chunks();

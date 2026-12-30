@@ -83,8 +83,8 @@ impl BlobHandle {
     }
 
     /// Check if this handle has expired based on TTL
-    pub(crate) fn is_expired(&self, ttl_ms: u64) -> bool {
-        now_ms().saturating_sub(self.timestamp) > ttl_ms
+    pub(crate) fn is_expired(&self, ttl_ms: Option<u64>) -> bool {
+        ttl_ms.is_some_and(|ttl| now_ms().saturating_sub(self.timestamp) > ttl)
     }
 
     /// Get the age of this handle in milliseconds
@@ -132,48 +132,61 @@ impl BlobHandle {
 /// Configuration for the blob store
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Size of each page in bytes (default: 64KB)
+    /// Page size for heap-mode (`SegmentedBackend`) only.
+    /// Has no effect when using `new_shared()` / `/dev/shm` — chunk size
+    /// is passed directly to `new_shared(config, namespace, chunk_size)`.
     pub page_size: usize,
 
-    /// Threshold for prefetching next page (0.0 - 1.0, default: 0.8)
+    /// Fraction of a chunk's capacity at which the next chunk is pre-allocated, by a
+    /// background thread. Lower = pre-allocate sooner (less stall risk); higher = less
+    /// /dev/shm usage; 1.0 = never. Default: 0.80. Shared mode only.
     pub prefetch_threshold: f32,
 
-    /// How long to keep empty pages before freeing (milliseconds, default: 5000)
+    /// How long (ms) to keep a fully-acknowledged chunk before freeing it.
+    /// Shorter = faster /dev/shm reclamation. Default: 5000.
     pub decay_timeout_ms: u64,
 
-    /// Default TTL for stored data (milliseconds, default: 30000)
-    pub default_ttl_ms: u64,
+    /// TTL (ms) after which data can no longer be read and may be freed, even if it was
+    /// never acknowledged. `None` = never expire: data stays until it is acknowledged.
+    /// Default: `Some(30000)`.
+    pub default_ttl_ms: Option<u64>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            page_size: 1024 * 1024,  // 1MB
-            prefetch_threshold: 0.8, // 80%
-            decay_timeout_ms: 5000,  // 5 seconds
-            default_ttl_ms: 30000,   // 30 seconds
+            page_size: 1024 * 1024,  // heap-mode only
+            prefetch_threshold: 0.80,
+            decay_timeout_ms: 5_000,
+            default_ttl_ms: Some(30_000),
         }
     }
 }
 
 impl Config {
-    /// Create a performance-optimized configuration
+    /// Low-latency shared-memory configuration.
+    ///
+    /// Pre-allocates the next chunk earlier (70% fill) to reduce the chance
+    /// of a writer stalling on chunk allocation. Reclaims `/dev/shm` quickly.
     pub fn performance() -> Self {
         Self {
-            page_size: 2 * 1024 * 1024, // 2MB (huge pages)
-            prefetch_threshold: 0.8,
-            decay_timeout_ms: 7000,
-            default_ttl_ms: 30000,
+            page_size: 1024 * 1024,   // heap-mode only
+            prefetch_threshold: 0.70, // pre-allocate sooner → less stall risk
+            decay_timeout_ms: 2_000,  // reclaim /dev/shm faster
+            default_ttl_ms: Some(30_000),
         }
     }
 
-    /// Create a memory-optimized configuration
+    /// Memory-efficient shared-memory configuration.
+    ///
+    /// Delays chunk pre-allocation until 95% fill (less `/dev/shm` headroom
+    /// held in reserve) and cleans up freed chunks aggressively.
     pub fn memory_efficient() -> Self {
         Self {
-            page_size: 512 * 1024,    // 512KB
-            prefetch_threshold: 0.90, // 90% - less aggressive prefetch
-            decay_timeout_ms: 1000,   // 1 second - faster cleanup
-            default_ttl_ms: 30000,
+            page_size: 512 * 1024,    // heap-mode only
+            prefetch_threshold: 0.95, // allocate only when nearly full
+            decay_timeout_ms: 500,    // aggressive /dev/shm cleanup
+            default_ttl_ms: Some(30_000),
         }
     }
 }
@@ -195,6 +208,24 @@ pub enum BlobError {
 
     #[error("Page is full")]
     PageFull,
+
+    #[error("A shared store with this name already exists")]
+    AlreadyExists,
+
+    #[error("No shared store with this name exists")]
+    NotFound,
+
+    #[error("The shared store is not fully initialised (its creator is still running or died)")]
+    NotReady,
+
+    #[error("The shared store has an incompatible layout version")]
+    IncompatibleVersion,
+
+    #[error("The shared store has a different store ID than expected")]
+    StoreIdMismatch,
+
+    #[error("Shared memory error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, BlobError>;

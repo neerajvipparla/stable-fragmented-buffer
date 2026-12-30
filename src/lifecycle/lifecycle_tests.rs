@@ -30,7 +30,21 @@ use std::time::Duration;
 fn ns() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static C: AtomicU32 = AtomicU32::new(1000);
-    format!("lt{}", C.fetch_add(1, Ordering::Relaxed))
+    let ns = format!("lt{}", C.fetch_add(1, Ordering::Relaxed));
+    // Left over if an earlier run was killed.
+    SharedBackend::cleanup_namespace(&ns).unwrap();
+    ns
+}
+
+/// Prefetching happens in the background. Wait for it, and return the chunk count.
+fn wait_for_chunks(backend: &SharedBackend, at_least: usize) -> usize {
+    for _ in 0..5000 {
+        if backend.chunk_count() >= at_least {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    backend.chunk_count()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -75,7 +89,7 @@ fn test_ack_cleanup_frees_chunks() {
     backend.acknowledge(&h2);
     println!("[6] Acknowledged all 3 handles");
 
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     let after_count = backend.chunk_count();
     println!(
         "[7] cleanup_chunks(ttl=30s, decay=0ms) -> freed {} chunks",
@@ -118,7 +132,7 @@ fn test_partial_ack_does_not_free() {
     println!("[3] Acknowledged entry 1 only (entry 2 NOT acked)");
     println!("    ack_count=1, entry_count=2 -> acked < entries -> NOT eligible");
 
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!("[4] cleanup_chunks -> freed {} chunks", freed);
 
     assert_eq!(freed, 0);
@@ -142,14 +156,14 @@ fn test_decay_timeout_prevents_premature_free() {
     backend.acknowledge(&h0);
     println!("[2] Acknowledged chunk {} entry", h0.page_id);
 
-    let freed = backend.cleanup_chunks(30_000, 60_000);
+    let freed = backend.cleanup_chunks(Some(30_000), 60_000);
     println!(
         "[3] cleanup_chunks(decay=60s) -> freed {} (should be 0, decay not elapsed)",
         freed
     );
     assert_eq!(freed, 0);
 
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!(
         "[4] cleanup_chunks(decay=0ms) -> freed {} (should be >=1, immediate decay)",
         freed
@@ -180,7 +194,7 @@ fn test_ttl_expiry_frees_unacked_chunks() {
     println!("[2] Sleeping 5ms to let TTL expire...");
     thread::sleep(Duration::from_millis(5));
 
-    let freed = backend.cleanup_chunks(1, 0); // ttl=1ms
+    let freed = backend.cleanup_chunks(Some(1), 0); // ttl=1ms
     println!(
         "[3] cleanup_chunks(ttl=1ms, decay=0ms) -> freed {} chunks",
         freed
@@ -203,7 +217,7 @@ fn test_ttl_does_not_expire_fresh_data() {
     let _h1 = backend.append(&[0xBBu8; 100]).unwrap();
     println!("[1] Wrote data, NOT acked (but data is fresh)");
 
-    let freed = backend.cleanup_chunks(30_000, 0); // ttl=30s
+    let freed = backend.cleanup_chunks(Some(30_000), 0); // ttl=30s
     println!(
         "[2] cleanup_chunks(ttl=30s) -> freed {} (should be 0, data is < 30s old)",
         freed
@@ -225,10 +239,10 @@ fn test_ttl_expiry_invalidates_handles() {
     println!("[1] Wrote handle on chunk {}", h0.page_id);
 
     thread::sleep(Duration::from_millis(5));
-    backend.cleanup_chunks(1, 0);
+    backend.cleanup_chunks(Some(1), 0);
     println!("[2] TTL-expired and cleaned up chunk {}", h0.page_id);
 
-    let result = backend.resolve(&h0, 30_000);
+    let result = backend.resolve(&h0, Some(30_000));
     println!(
         "[3] resolve(h0) -> {:?} (should be None — chunk was unlinked)",
         result.as_ref().map(|v| v.len())
@@ -257,7 +271,7 @@ fn test_prefetch_allocates_next_chunk() {
         h.page_id, usage_pct
     );
 
-    let count = backend.chunk_count();
+    let count = wait_for_chunks(&backend, 2);
     println!(
         "[3] chunk_count = {} (should be >= 2 — prefetch triggered!)",
         count
@@ -302,7 +316,7 @@ fn test_prefetch_reduces_overflow_latency() {
     let backend = SharedBackend::create(&ns, chunk_size, None).unwrap();
 
     let _h1 = backend.append(&[0xAAu8; 85]).unwrap();
-    let count_after_prefetch = backend.chunk_count();
+    let count_after_prefetch = wait_for_chunks(&backend, 2);
     println!(
         "[1] Wrote 85/100B -> prefetch fired -> chunk_count = {}",
         count_after_prefetch
@@ -338,13 +352,13 @@ fn test_cleanup_removes_shm_files() {
     let freed_chunk_id = h0.page_id;
     println!("[1] Wrote to chunk {} and overflowed", freed_chunk_id);
 
+    let shm_path = format!("/{}", backend.chunk_object_name(freed_chunk_id));
     backend.acknowledge(&h0);
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!("[2] Acked and cleaned up -> freed {} chunk(s)", freed);
 
     #[cfg(unix)]
     {
-        let shm_path = format!("/{}_data_{}", ns, freed_chunk_id);
         let shm_name = std::ffi::CString::new(shm_path.as_str()).unwrap();
         let fd = unsafe { libc::shm_open(shm_name.as_ptr(), libc::O_RDONLY, 0o600) };
         println!(
@@ -375,12 +389,12 @@ fn test_write_after_cleanup_uses_new_chunks() {
     backend.acknowledge(&h0);
     backend.acknowledge(&h1);
     backend.acknowledge(&h2);
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!("[2] Acked all, cleanup freed {} chunks", freed);
 
     let new_data = b"fresh data after cleanup";
     let h_new = backend.append(new_data).unwrap();
-    let resolved = backend.resolve(&h_new, 30_000).unwrap();
+    let resolved = backend.resolve(&h_new, Some(30_000)).unwrap();
     println!(
         "[3] Wrote '{}' -> chunk {}, offset {}",
         String::from_utf8_lossy(new_data),
@@ -403,7 +417,7 @@ fn test_lifecycle_manager_single_cycle() {
     let ns = ns();
     let config = Config {
         decay_timeout_ms: 0,
-        default_ttl_ms: 30_000,
+        default_ttl_ms: Some(30_000),
         ..Default::default()
     };
     let store =
@@ -434,7 +448,7 @@ fn test_lifecycle_manager_background_thread() {
     let ns = ns();
     let config = Config {
         decay_timeout_ms: 0,
-        default_ttl_ms: 30_000,
+        default_ttl_ms: Some(30_000),
         ..Default::default()
     };
     let store =
@@ -467,7 +481,7 @@ fn test_lifecycle_manager_stops_on_drop() {
     let ns = ns();
     let config = Config {
         decay_timeout_ms: 0,
-        default_ttl_ms: 30_000,
+        default_ttl_ms: Some(30_000),
         ..Default::default()
     };
     let store =
@@ -492,7 +506,7 @@ fn test_lifecycle_ttl_expiry_via_manager() {
     let ns = ns();
     let config = Config {
         decay_timeout_ms: 0,
-        default_ttl_ms: 1, // 1ms TTL
+        default_ttl_ms: Some(1), // 1ms TTL
         ..Default::default()
     };
     let store =
@@ -528,7 +542,7 @@ fn test_concurrent_append_during_cleanup() {
     let ns = ns();
     let config = Config {
         decay_timeout_ms: 0,
-        default_ttl_ms: 30_000,
+        default_ttl_ms: Some(30_000),
         ..Default::default()
     };
     let store =
@@ -603,7 +617,7 @@ fn test_cleanup_does_not_corrupt_active_chunk() {
     backend.acknowledge(&h2);
     println!("[2] Acknowledged both entries (all entries on active chunk are acked)");
 
-    let freed = backend.cleanup_chunks(30_000, 0);
+    let freed = backend.cleanup_chunks(Some(30_000), 0);
     println!("[3] cleanup_chunks -> freed {} (should be 0!)", freed);
     println!(
         "    Even though all entries are acked, chunk {} is the active write_head",
@@ -613,7 +627,7 @@ fn test_cleanup_does_not_corrupt_active_chunk() {
     assert_eq!(freed, 0);
 
     let h3 = backend.append(&[0xCCu8; 50]).unwrap();
-    let data = backend.resolve(&h3, 30_000).unwrap();
+    let data = backend.resolve(&h3, Some(30_000)).unwrap();
     println!(
         "[4] Wrote and resolved new entry on chunk {} -> {} bytes OK",
         h3.page_id,
