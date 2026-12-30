@@ -1,3 +1,5 @@
+> **Historical note.** An old work plan. It does not describe the current code; see [README.md](../../README.md).
+
 # shm-perf-fixes — Implementation Phases
 
 Fixes six issues found in the initial benchmark run against the `/dev/shm` shared-memory path.
