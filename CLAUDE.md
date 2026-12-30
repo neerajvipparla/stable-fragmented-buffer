@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code in this repository.
 
 ## Commands
 
@@ -15,7 +15,11 @@ cargo bench --bench append_throughput
 ## Architecture
 
 A blob store with **pointer stability**: written data never moves, because fixed-size
-pages or chunks are chained. `README.md` describes the behaviour and limits.
+pages or chunks are chained. `README.md` describes the behaviour and limits;
+`stable_fragmented_buffer_docs.md` lists the shared-mode calls.
+
+DMXP-MPMC, a sibling repository, builds against this crate by path (as `sfb`). Check it after
+changing the public API.
 
 ```
 src/
