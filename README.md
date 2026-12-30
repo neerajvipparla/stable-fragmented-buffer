@@ -13,18 +13,8 @@ a store can write to all of it. Shared mode works on Linux and macOS, between pr
 
 ## Install
 
-Not published yet. This works once the beta is published:
-
 ```sh
 cargo add stable-fragmented-buffer
-```
-
-Until then, clone [the repository](https://github.com/neerajvipparla/stable-fragmented-buffer)
-and use a path dependency:
-
-```toml
-[dependencies]
-stable-fragmented-buffer = { path = "../stable-fragmented-buffer" }
 ```
 
 ## Features
