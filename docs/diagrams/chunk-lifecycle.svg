@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 960" width="1000" height="960" role="img" aria-labelledby="t d">
+<title id="t">The life of a chunk: open, sealed, freed</title>
+<desc id="d">A chunk is created open and accepts appends. It is sealed by a writer whose shard moves to another chunk, by a writer at the chunk limit, or by cleanup when no shard points at it. A sealed chunk is never written again. It is freed when cleanup finds every entry acknowledged for the decay timeout, when cleanup finds it older than the TTL, when a writer at the limit finds it fully acknowledged, or by free_chunk. Acknowledging alone only counts.</desc>
+<style>
+svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hl:#ffc021;--stop:#c8270d}
+@media (prefers-color-scheme: dark){svg{--bg:#222222;--panel:#393939;--cell:#303030;--line:#565656;--ink:#ededed;--ink2:#b5b5b5;--stop:#ff6b4d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink);font-size:18px}
+.n{font-size:17px;fill:var(--ink2)}
+.p{font-size:20px;font-weight:600}
+.m,.m tspan{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.onhl{fill:#1b1b1b}
+.stop{fill:var(--stop)}
+.bg{fill:var(--bg)}
+.panel{fill:var(--panel)}
+.cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
+.box{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.hl{fill:var(--hl);stroke:var(--line);stroke-width:1}
+.no{fill:none;stroke:var(--stop);stroke-width:2}
+.a{fill:none;stroke:var(--ink);stroke-width:2}
+.head{fill:var(--ink)}
+</style>
+<defs><marker id="h" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="1000" height="960"/>
+<text x="20" y="34" class="n">Created by a writer that needs room, by prefetch (at 80% full), or with the store.</text>
+<text x="20" y="76" class="p">Open</text>
+<text x="84" y="76" class="n">accepts appends</text>
+<rect class="cell" x="20" y="90" width="60" height="56"/>
+<text x="50" y="124" class="n" text-anchor="middle">hdr</text>
+<rect class="cell" x="80" y="90" width="80" height="56"/>
+<text x="120" y="124" class="n" text-anchor="middle">entry</text>
+<rect class="hl" x="160" y="90" width="90" height="56"/>
+<text x="205" y="124" class="onhl" text-anchor="middle">entry</text>
+<rect class="cell" x="250" y="90" width="100" height="56"/>
+<text x="300" y="124" class="n" text-anchor="middle">free</text>
+<path class="a" d="M185 146 L185 388" marker-end="url(#h)"/>
+<text x="205" y="186">Sealed by one of these, then never reopened:</text>
+<text x="205" y="224">a writer</text>
+<text x="400" y="224" class="n">its shard moves on because the chunk has no room</text>
+<text x="205" y="254">a writer at the limit</text>
+<text x="400" y="254" class="n">fully read with no room; or idle 1 s with no room;</text>
+<text x="205" y="284"></text>
+<text x="400" y="284" class="n">or, if nothing is sealed, the fullest one without room</text>
+<text x="205" y="314">cleanup</text>
+<text x="400" y="314" class="n">no shard points at it (its writer died moving on,</text>
+<text x="205" y="344"></text>
+<text x="400" y="344" class="n">or it is a second unused spare)</text>
+<text x="20" y="416" class="p">Sealed</text>
+<text x="104" y="416" class="n">never written again</text>
+<rect class="cell" x="20" y="430" width="60" height="56"/>
+<text x="50" y="464" class="n" text-anchor="middle">hdr</text>
+<rect class="cell" x="80" y="430" width="80" height="56"/>
+<text x="120" y="464" class="n" text-anchor="middle">entry</text>
+<rect class="hl" x="160" y="430" width="90" height="56"/>
+<text x="205" y="464" class="onhl" text-anchor="middle">entry</text>
+<rect class="panel" x="250" y="430" width="100" height="56"/>
+<text x="300" y="464" class="n" text-anchor="middle">unused</text>
+<text x="20" y="516" class="m">acknowledge_shared()</text>
+<text x="20" y="540" class="n">only adds to a count.</text>
+<text x="20" y="564" class="n">It frees nothing itself.</text>
+<path class="a" d="M320 486 L320 814" marker-end="url(#h)"/>
+<text x="340" y="528">Freed by any one of these:</text>
+<text x="340" y="574">cleanup</text>
+<text x="540" y="574" class="n">every entry acknowledged, and</text>
+<text x="540" y="600" class="n">decay_timeout_ms passed (default 5 s)</text>
+<text x="340" y="640">cleanup</text>
+<text x="540" y="640" class="n">sealed more than default_ttl_ms ago</text>
+<text x="540" y="666" class="n">(default 30 s; None: never), acked or not</text>
+<text x="340" y="706">a writer at the limit</text>
+<text x="540" y="706" class="n">every entry acknowledged: no waiting</text>
+<text x="340" y="746" class="m">free_chunk(ref)</text>
+<text x="540" y="746" class="n">your own call, acked or not; find candidates</text>
+<text x="540" y="772" class="n">with stale_chunks(min_age_ms)</text>
+<text x="20" y="842" class="p">Freed</text>
+<text x="94" y="842" class="n">the name is gone; processes that still map it can finish reading</text>
+<rect class="box" x="20" y="854" width="330" height="56"/>
+<text x="185" y="888" class="n" text-anchor="middle">name unlinked</text>
+<text x="370" y="874" class="n">Nothing runs cleanup by itself: call cleanup_shared(),</text>
+<text x="370" y="900" class="n">or start_cleanup(interval) for a background thread.</text>
+<text x="20" y="942" class="n">Deleting the store (dropping its creator, or cleanup_namespace) unlinks every chunk at once.</text>
+</svg>

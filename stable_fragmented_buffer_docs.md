@@ -1,13 +1,16 @@
 # `stable-fragmented-buffer`: dependency guide for DMXP-MPMC
 
 A shared-memory blob store for payloads too large for a ring-buffer slot. Behaviour,
-limits and configuration are in [README.md](README.md); this page is the API.
+limits and configuration are in [README.md](README.md), the design in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); this page is the API.
 Layout version 4. Linux and macOS.
+
+The crate is not on crates.io yet, so depend on a clone by path:
 
 ```toml
 [dependencies]
 # `sfb` is the name DMXP uses for it.
-sfb = { package = "stable-fragmented-buffer", version = "0.1.0" }
+sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffer" }
 ```
 
 ## `PinnedBlobStore`, shared mode
@@ -46,7 +49,7 @@ debug_chunks()
 
 | `BlobError` | Meaning |
 |---|---|
-| `OutOfMemory` | chunk limit reached or no shared memory; retry after acknowledgements |
+| `OutOfMemory` | chunk limit reached (or `max_chunks` of 0) or no shared memory; retry after acknowledgements |
 | `DataTooLarge` | payload empty or larger than a chunk, or bad chunk size |
 | `AlreadyExists` | create found a store, even a half-made one |
 | `NotFound` | no such store, or it was deleted |

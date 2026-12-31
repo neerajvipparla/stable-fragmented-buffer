@@ -1,7 +1,8 @@
 # How the shared store stays fast
 
 The design of the shared-memory store (layout version 4) as far as it concerns speed, and the
-reasons for it. The [README](../../README.md) describes how to use the store. The code is in
+reasons for it. The [README](../../README.md) describes how to use the store, and
+[ARCHITECTURE.md](../ARCHITECTURE.md) shows the whole design in diagrams. The code is in
 [shared.rs](../../src/backend/shared.rs) and [shared/](../../src/backend/shared).
 
 This page began as a work plan. All of it was done, but parts of the result differ from the plan;
@@ -21,7 +22,8 @@ This page began as a work plan. All of it was done, but parts of the result diff
 1. Pick a shard, and from it the chunk to write to.
 2. Reserve space: one compare-and-swap on the chunk's `usage` word.
 3. Copy the data in.
-4. Return a 24-byte handle.
+4. Make the 24-byte handle and return it. If the chunk was sealed during the copy and is
+   already marked to be freed, move to another chunk and copy again.
 
 If the chunk has no room, the shard moves to another one: a spare, a new one, or one that another
 shard is using. The full chunk is then sealed and never written again.

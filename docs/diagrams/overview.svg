@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 810" width="1000" height="810" role="img" aria-labelledby="t d">
+<title id="t">A shared store: two processes, one control file, chunks, and the handle</title>
+<desc id="d">The writer process calls append_shared, which copies the bytes into a chunk in shared memory and returns a 24-byte handle. The writer sends the handle to the reader over its own channel. The reader calls resolve, which copies the bytes out, then acknowledge_shared, which only counts. Each process has its own mappings of the shared objects. The control file holds the settings, chunk counters, eight shard heads and a directory of 16,384 slots. A lock file on disk is held to create and free chunks.</desc>
+<style>
+svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hl:#ffc021;--stop:#c8270d}
+@media (prefers-color-scheme: dark){svg{--bg:#222222;--panel:#393939;--cell:#303030;--line:#565656;--ink:#ededed;--ink2:#b5b5b5;--stop:#ff6b4d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink);font-size:18px}
+.n{font-size:17px;fill:var(--ink2)}
+.p{font-size:20px;font-weight:600}
+.m,.m tspan{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.onhl{fill:#1b1b1b}
+.stop{fill:var(--stop)}
+.bg{fill:var(--bg)}
+.panel{fill:var(--panel)}
+.cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
+.box{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.hl{fill:var(--hl);stroke:var(--line);stroke-width:1}
+.no{fill:none;stroke:var(--stop);stroke-width:2}
+.a{fill:none;stroke:var(--ink);stroke-width:2}
+.head{fill:var(--ink)}
+</style>
+<defs><marker id="h" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="1000" height="810"/>
+<rect class="panel" x="20" y="20" width="310" height="190"/>
+<text x="36" y="50" class="p">Writer process</text>
+<text x="36" y="80" class="m">append_shared(bytes)</text>
+<text x="36" y="108" class="n">returns a handle</text>
+<rect class="box" x="36" y="126" width="278" height="68"/>
+<text x="46" y="151" class="n">its own mappings of the</text>
+<text x="46" y="177" class="n">control file and chunks</text>
+<rect class="panel" x="630" y="20" width="350" height="190"/>
+<text x="646" y="50" class="p">Reader process</text>
+<text x="646" y="80" class="m">resolve(&amp;handle)</text>
+<text x="646" y="108" class="m">acknowledge_shared(&amp;handle)</text>
+<rect class="box" x="646" y="126" width="318" height="68"/>
+<text x="656" y="151" class="n">its own mappings of the</text>
+<text x="656" y="177" class="n">control file and chunks</text>
+<text x="475" y="48" class="p" text-anchor="middle">Your own channel</text>
+<text x="475" y="74" class="n" text-anchor="middle">pipe, socket, queue …</text>
+<rect class="hl" x="390" y="90" width="170" height="50"/>
+<text x="475" y="121" class="onhl" text-anchor="middle">handle, 24 bytes</text>
+<path class="a" d="M330 115 L390 115" marker-end="url(#h)"/>
+<path class="a" d="M560 115 L630 115" marker-end="url(#h)"/>
+<text x="360" y="104" text-anchor="middle">2</text>
+<text x="595" y="104" text-anchor="middle">3</text>
+<rect class="panel" x="20" y="260" width="960" height="480"/>
+<text x="36" y="292" class="p">Shared memory</text>
+<text x="964" y="292" class="n" text-anchor="end">POSIX shm objects, mode 0600</text>
+<text x="40" y="340" class="m">chunk /sfb{instance}-{id}</text>
+<rect class="cell" x="40" y="356" width="180" height="56"/>
+<text x="130" y="381" text-anchor="middle">header 384 B</text>
+<text x="130" y="403" class="m n" text-anchor="middle">usage, acked</text>
+<rect class="cell" x="220" y="356" width="130" height="56"/>
+<text x="285" y="390" class="n" text-anchor="middle">entry</text>
+<rect class="hl" x="350" y="356" width="300" height="56"/>
+<text x="500" y="390" class="onhl" text-anchor="middle">your bytes</text>
+<rect class="cell" x="650" y="356" width="110" height="56"/>
+<text x="705" y="390" class="n" text-anchor="middle">entry</text>
+<rect class="cell" x="760" y="356" width="200" height="56"/>
+<text x="860" y="390" class="n" text-anchor="middle">free space</text>
+<path class="a" d="M175 210 L175 237 L410 237 L410 356" marker-end="url(#h)"/>
+<path class="a" d="M590 356 L590 237 L825 237 L825 210" marker-end="url(#h)"/>
+<text x="188" y="229">1  copy in</text>
+<text x="812" y="229" text-anchor="end">4  copy out</text>
+<text x="40" y="502" class="m">control file /{ns}_ctrl</text>
+<text x="960" y="502" class="n" text-anchor="end">one per store, 256.5 KiB</text>
+<rect class="cell" x="40" y="516" width="250" height="56"/>
+<text x="165.0" y="550" text-anchor="middle">settings</text>
+<rect class="cell" x="290" y="516" width="190" height="56"/>
+<text x="385.0" y="550" text-anchor="middle">chunk counters</text>
+<rect class="cell" x="480" y="516" width="170" height="56"/>
+<text x="565.0" y="550" text-anchor="middle">8 shard heads</text>
+<rect class="cell" x="650" y="516" width="310" height="56"/>
+<text x="805.0" y="550" text-anchor="middle">directory: 16,384 slots</text>
+<text x="40" y="598" class="n">settings: version, state, chunk size and limit,</text>
+<text x="40" y="621" class="n">store ID, random instance number</text>
+<text x="40" y="644" class="n">counters: next chunk ID, totals of freed chunks</text>
+<text x="40" y="667" class="n">directory: also when each slot was claimed</text>
+<path class="a" d="M565 516 L565 450 L860 450 L860 412" marker-end="url(#h)"/>
+<text x="578" y="475" class="n">each names the chunk to append to</text>
+<path class="a" d="M805 572 L805 624" marker-end="url(#h)"/>
+<text x="793" y="604" class="n" text-anchor="end">one slot names one chunk</text>
+<rect class="cell" x="620" y="624" width="60" height="40"/>
+<rect class="cell" x="680" y="624" width="120" height="40"/>
+<rect class="cell" x="800" y="624" width="100" height="40"/>
+<rect class="cell" x="900" y="624" width="60" height="40"/>
+<text x="620" y="692" class="n">other chunks, same layout</text>
+<text x="40" y="700" class="n">A store is this control file plus its chunks. No server process.</text>
+<rect class="box" x="20" y="756" width="960" height="40"/>
+<text x="36" y="782" class="n">lock file .sfb-{hash}.lock: held to create or free chunks, not to append into a chunk that has room</text>
+</svg>
