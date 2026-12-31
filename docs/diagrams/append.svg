@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 990" width="1000" height="990" role="img" aria-labelledby="t d">
+<title id="t">The append path and what a reader checks</title>
+<desc id="d">A writer picks one of eight shards, reserves space and counts the entry with one compare-and-swap on the chunk usage word, copies the bytes, and builds a handle. If the chunk was sealed meanwhile and is about to be freed, the writer retries. If there is no room it takes a spare chunk, makes one, or shares another open one; at the limit it frees fully read chunks, and otherwise returns OutOfMemory. A reader checks the TTL, that the chunk is ready and the generation matches, and that the range is inside the chunk, and then copies the bytes.</desc>
+<style>
+svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hl:#ffc021;--stop:#c8270d}
+@media (prefers-color-scheme: dark){svg{--bg:#222222;--panel:#393939;--cell:#303030;--line:#565656;--ink:#ededed;--ink2:#b5b5b5;--stop:#ff6b4d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink);font-size:18px}
+.n{font-size:17px;fill:var(--ink2)}
+.p{font-size:20px;font-weight:600}
+.m,.m tspan{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.onhl{fill:#1b1b1b}
+.stop{fill:var(--stop)}
+.bg{fill:var(--bg)}
+.panel{fill:var(--panel)}
+.cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
+.box{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.hl{fill:var(--hl);stroke:var(--line);stroke-width:1}
+.no{fill:none;stroke:var(--stop);stroke-width:2}
+.a{fill:none;stroke:var(--ink);stroke-width:2}
+.head{fill:var(--ink)}
+</style>
+<defs><marker id="h" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="1000" height="990"/>
+<text x="20" y="34" class="p">One chunk</text>
+<rect class="cell" x="20" y="50" width="180" height="56"/>
+<text x="110" y="75" text-anchor="middle">header</text>
+<text x="110" y="97" class="m n" text-anchor="middle">usage, acked</text>
+<rect class="cell" x="200" y="50" width="150" height="56"/>
+<text x="275" y="84" class="n" text-anchor="middle">entry</text>
+<rect class="cell" x="350" y="50" width="150" height="56"/>
+<text x="425" y="84" class="n" text-anchor="middle">entry</text>
+<rect class="hl" x="500" y="50" width="270" height="56"/>
+<text x="635" y="84" class="onhl" text-anchor="middle">reserved for you</text>
+<rect class="cell" x="770" y="50" width="210" height="56"/>
+<text x="875" y="84" class="n" text-anchor="middle">free</text>
+<text x="20" y="138" class="n">the usage word, one 64-bit atomic:</text>
+<rect class="cell" x="330" y="120" width="110" height="42"/>
+<text x="385" y="147" text-anchor="middle">seal, 1</text>
+<rect class="cell" x="440" y="120" width="210" height="42"/>
+<text x="545" y="147" text-anchor="middle">entries, 31 bits</text>
+<rect class="cell" x="650" y="120" width="230" height="42"/>
+<text x="765" y="147" text-anchor="middle">bytes used, 32 bits</text>
+<text x="20" y="204" class="p">Append</text>
+<rect class="panel" x="20" y="218" width="450" height="70"/>
+<text x="36" y="246">1  Pick a shard; read its current chunk</text>
+<text x="36" y="272" class="n">8 shards, by process ID and thread ID</text>
+<rect class="panel" x="20" y="318" width="450" height="96"/>
+<text x="36" y="346">2  Reserve: one compare-and-swap on usage</text>
+<text x="36" y="372" class="n">bytes used + length, entries + 1, in one step</text>
+<text x="36" y="398" class="n">fails if the chunk is sealed or has no room</text>
+<rect class="panel" x="20" y="444" width="450" height="70"/>
+<text x="36" y="472">3  Copy the bytes into the reserved range</text>
+<text x="36" y="498" class="n">no lock; other writers copy beside you</text>
+<rect class="panel" x="20" y="544" width="450" height="122"/>
+<text x="36" y="572">4  Make the handle and return it</text>
+<text x="36" y="598" class="n">it is timestamped here; if the chunk was</text>
+<text x="36" y="624" class="n">sealed meanwhile and is about to be freed,</text>
+<text x="36" y="650" class="n">move to another chunk and copy again</text>
+<path class="a" d="M245 288 L245 318" marker-end="url(#h)"/>
+<path class="a" d="M245 414 L245 444" marker-end="url(#h)"/>
+<path class="a" d="M245 514 L245 544" marker-end="url(#h)"/>
+<rect class="box" x="580" y="218" width="400" height="398"/>
+<text x="596" y="248">No room: find another chunk</text>
+<text x="596" y="282" class="n">a ready, unused spare, or</text>
+<text x="596" y="308" class="n">a new one (takes the lock file);</text>
+<text x="596" y="334" class="n">if none can be made, the emptiest</text>
+<text x="596" y="360" class="n">open chunk with room on a shard;</text>
+<text x="596" y="386" class="n">else free chunks already fully read</text>
+<text x="596" y="412" class="n">and try again</text>
+<text x="596" y="456" class="n">Then seal the full chunk and point</text>
+<text x="596" y="482" class="n">the shard at the new one.</text>
+<rect class="no" x="596" y="504" width="368" height="96"/>
+<text x="610" y="532" class="stop">Nothing found: OutOfMemory</text>
+<text x="610" y="558" class="n">chunk limit reached or no memory;</text>
+<text x="610" y="584" class="n">retry after more acknowledgements</text>
+<path class="a" d="M470 342 L580 342" marker-end="url(#h)"/>
+<text x="525" y="332" class="n" text-anchor="middle">no room</text>
+<path class="a" d="M580 390 L470 390" marker-end="url(#h)"/>
+<text x="525" y="412" class="n" text-anchor="middle">retry</text>
+<text x="20" y="718" class="p">Resolve, in any process</text>
+<rect class="hl" x="20" y="734" width="200" height="56"/>
+<text x="120" y="768" class="onhl" text-anchor="middle">handle</text>
+<text x="240" y="756" class="m n">page_id, offset, size, generation, timestamp</text>
+<text x="240" y="782" class="n">24 bytes; treated as untrusted</text>
+<rect class="panel" x="20" y="820" width="210" height="108"/>
+<text x="32" y="848">1  Not expired</text>
+<text x="32" y="874" class="n">timestamp is</text>
+<text x="32" y="900" class="n">within the TTL</text>
+<rect class="panel" x="260" y="820" width="260" height="108"/>
+<text x="272" y="848">2  Right chunk</text>
+<text x="272" y="874" class="n">it exists, is ready and</text>
+<text x="272" y="900" class="n">has this generation</text>
+<rect class="panel" x="550" y="820" width="210" height="108"/>
+<text x="562" y="848">3  In bounds</text>
+<text x="562" y="874" class="n">offset + size fits</text>
+<text x="562" y="900" class="n">in the chunk</text>
+<rect class="panel" x="790" y="820" width="190" height="108"/>
+<text x="802" y="848">4  Copy</text>
+<text x="802" y="874" class="n">returns a new</text>
+<text x="802" y="900" class="m n">Vec&lt;u8&gt;</text>
+<path class="a" d="M120 790 L120 820" marker-end="url(#h)"/>
+<path class="a" d="M230 874 L260 874" marker-end="url(#h)"/>
+<path class="a" d="M520 874 L550 874" marker-end="url(#h)"/>
+<path class="a" d="M760 874 L790 874" marker-end="url(#h)"/>
+<text x="20" y="962" class="n">A check that fails gives None. No checksum: a reader trusts the bytes that the handle points at.</text>
+</svg>
