@@ -14,6 +14,23 @@ to the reader yourself, over a pipe, socket, queue or whatever you already have.
 It is a beta: the API and the shared-memory layout can change between versions, and all
 processes that share a store must use the same version.
 
+## Install
+
+The crate is not on crates.io yet. Clone it next to your project:
+
+```sh
+git clone https://github.com/neerajvipparla/stable-fragmented-buffer
+```
+
+and add it to your `Cargo.toml` by path:
+
+```toml
+[dependencies]
+stable-fragmented-buffer = { path = "../stable-fragmented-buffer" }
+```
+
+It needs Rust 1.82 or newer. Shared mode works on Linux and macOS.
+
 ## Quick start
 
 A writer and a reader process. This program starts itself a second time as the reader and
@@ -56,23 +73,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 It prints `read 1000000 bytes`.
-
-## Install
-
-The crate is not on crates.io yet. Clone it next to your project:
-
-```sh
-git clone https://github.com/neerajvipparla/stable-fragmented-buffer
-```
-
-and add it to your `Cargo.toml` by path:
-
-```toml
-[dependencies]
-stable-fragmented-buffer = { path = "../stable-fragmented-buffer" }
-```
-
-It needs Rust 1.82 or newer. Shared mode works on Linux and macOS.
 
 ## When to use it
 

@@ -27,7 +27,9 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <rect class="cell" x="20" y="90" width="60" height="56"/>
 <text x="50" y="124" class="n" text-anchor="middle">hdr</text>
 <rect class="cell" x="80" y="90" width="80" height="56"/>
+<text x="120" y="124" class="n" text-anchor="middle">entry</text>
 <rect class="hl" x="160" y="90" width="90" height="56"/>
+<text x="205" y="124" class="onhl" text-anchor="middle">entry</text>
 <rect class="cell" x="250" y="90" width="100" height="56"/>
 <text x="300" y="124" class="n" text-anchor="middle">free</text>
 <path class="a" d="M185 146 L185 388" marker-end="url(#h)"/>
@@ -47,7 +49,9 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <rect class="cell" x="20" y="430" width="60" height="56"/>
 <text x="50" y="464" class="n" text-anchor="middle">hdr</text>
 <rect class="cell" x="80" y="430" width="80" height="56"/>
+<text x="120" y="464" class="n" text-anchor="middle">entry</text>
 <rect class="hl" x="160" y="430" width="90" height="56"/>
+<text x="205" y="464" class="onhl" text-anchor="middle">entry</text>
 <rect class="panel" x="250" y="430" width="100" height="56"/>
 <text x="300" y="464" class="n" text-anchor="middle">unused</text>
 <text x="20" y="516" class="m">acknowledge_shared()</text>
