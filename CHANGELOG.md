@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The background threads no longer take signals meant for the program. On Linux, a Ctrl-C could reach
+  one of them instead of the main thread.
+
 ## 0.1.0 (2026-12-30)
 
 First public beta. The API and the shared-memory layout may still change.
