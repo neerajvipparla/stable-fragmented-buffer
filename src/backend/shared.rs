@@ -685,9 +685,7 @@ impl Worker {
         let pid = std::process::id();
         if jobs.thread.as_ref().is_none_or(|(p, _)| *p != pid) {
             let (worker, store) = (Arc::clone(self), Arc::clone(store));
-            let spawned = std::thread::Builder::new()
-                .name("sfb-prefetch".into())
-                .spawn(move || worker.run(&store));
+            let spawned = crate::background::spawn("sfb-prefetch", move || worker.run(&store));
             match spawned {
                 Ok(handle) => jobs.thread = Some((pid, handle)),
                 Err(_) => return,

@@ -34,6 +34,7 @@
 //! ```
 
 pub mod backend;
+mod background;
 pub mod lifecycle;
 pub mod page;
 pub mod profiling;

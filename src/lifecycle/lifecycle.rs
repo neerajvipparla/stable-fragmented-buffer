@@ -60,7 +60,7 @@ impl LifecycleManager {
     ///
     /// Time: O(1) to spawn. Each cycle is O(p + c).
     pub fn start_background_cleanup(self, interval: Duration) {
-        thread::spawn(move || {
+        let thread = crate::background::spawn("sfb-cleanup", move || {
             loop {
                 thread::sleep(interval);
 
@@ -73,5 +73,7 @@ impl LifecycleManager {
                 self.maintenance_cycle();
             }
         });
+        // As `std::thread::spawn` does.
+        thread.expect("failed to spawn thread");
     }
 }
